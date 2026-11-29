@@ -771,7 +771,7 @@ function Invoke-SetRegion {
         $tzEsc = $tzId.Replace("'", "''")
         $tmpScript = "`$ErrorActionPreference = 'Stop'`r`nSet-TimeZone -Id '$tzEsc'`r`nif ((Get-TimeZone).Id -ne '$tzEsc') { exit 1 }`r`n"
         $tmpScript | Out-File -Encoding utf8 $tmp
-        $proc = Start-Process powershell -Verb RunAs -Wait -PassThru -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$tmp`""
+        $proc = Start-Process powershell -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ArgumentList "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$tmp`""
         if ($proc -and $proc.ExitCode -eq 0) {
             "OK:时区已设置为 $tzId"
         } else {
@@ -1884,7 +1884,25 @@ function Invoke-Fix {
     }
     if ($bgNeedRegister) {
         $bgEsc = $BASE.Replace("'", "''")
-        $adminScript += "`$bgPath = '$bgEsc\claude-bodyguard.ps1'; `$a = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument ('-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"' + `$bgPath + '`"'); `$t = New-ScheduledTaskTrigger -AtLogOn; `$s = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew; Register-ScheduledTask -TaskName 'ClaudeBodyguard' -Action `$a -Trigger `$t -Settings `$s -Force | Out-Null; Stop-ScheduledTask -TaskName 'ClaudeBodyguard' -ErrorAction SilentlyContinue; Start-ScheduledTask -TaskName 'ClaudeBodyguard'"
+        # 注册走 VBS 静默启动器:计划任务直接跑 powershell -WindowStyle Hidden 在登录
+        # 瞬间仍会闪控制台窗口,wscript 本身无窗口。VBS 由安装器生成;这里兜底重建
+        # (升级后 VBS 已在,丢失时也按同一格式补写,保证两条注册路径一致)。
+        # 引号一律走 `$q 变量拼接:管理员临时脚本是纯 PS 代码,双引号嵌套(PS 转义与
+        # VBS 转义叠三层)人工核对必错;`$q = [char]34 让每处引号都显式可见。
+        $adminScript += "`$bgPath = '$bgEsc\claude-bodyguard.ps1';"
+        $adminScript += "`$bgVbs = '$bgEsc\bodyguard_silent.vbs';"
+        $adminScript += "if (-not (Test-Path -LiteralPath `$bgVbs)) {"
+        $adminScript += "    `$q = [string][char]34"
+        # VBS 必须用 CreateObject(""WScript.Shell"") —— WScript 对象本身没有 .Shell 属性,
+        # 直接写 WScript.Shell.Run 报 800A01B6(对象不支持此属性或方法)。
+        $adminScript += "    `$vbs = @('Set WshShell = CreateObject(' + `$q + 'WScript.Shell' + `$q + ')', 'WshShell.Run ' + `$q + 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File ' + `$q + `$q + `$bgPath + `$q + `$q + `$q + ', 0, True')"
+        $adminScript += "    [System.IO.File]::WriteAllLines(`$bgVbs, `$vbs, (New-Object System.Text.UTF8Encoding(`$false)))"
+        $adminScript += "}"
+        $adminScript += "`$a = New-ScheduledTaskAction -Execute 'wscript.exe' -Argument ('//B //Nologo ' + `$q + `$bgVbs + `$q);"
+        $adminScript += "`$t = New-ScheduledTaskTrigger -AtLogOn;"
+        $adminScript += "`$s = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew;"
+        $adminScript += "Register-ScheduledTask -TaskName 'ClaudeBodyguard' -Action `$a -Trigger `$t -Settings `$s -Force | Out-Null;"
+        $adminScript += "Stop-ScheduledTask -TaskName 'ClaudeBodyguard' -ErrorAction SilentlyContinue; Start-ScheduledTask -TaskName 'ClaudeBodyguard'"
     } elseif (-not $bgAlive) {
         $adminScript += "Start-ScheduledTask -TaskName 'ClaudeBodyguard'"
     }
@@ -1892,7 +1910,7 @@ function Invoke-Fix {
         "FIX:修复时区/IPv6/DNS/保镖(需要管理员授权)..."
         $tmp = "$env:TEMP\claude-fix-$([guid]::NewGuid().Guid).ps1"
         ($adminScript -join "`n") | Out-File -Encoding utf8 $tmp
-        try { Start-Process powershell -Verb RunAs -Wait -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$tmp`"" } catch { "FIX:管理员授权被取消" }
+        try { Start-Process powershell -Verb RunAs -WindowStyle Hidden -Wait -ArgumentList "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$tmp`"" } catch { "FIX:管理员授权被取消" }
         Remove-Item $tmp -ErrorAction SilentlyContinue
         "FIX:时区/IPv6/DNS/保镖 ✓"
     } else {

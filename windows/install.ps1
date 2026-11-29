@@ -288,11 +288,30 @@ if (Test-Path -LiteralPath $versionSrc) {
 Write-Host "[OK] 版本: $appVersion" -ForegroundColor Green
 Write-Host "[OK] 核心文件已安装到 $BASE (代理模式: $PROXY_MODE)" -ForegroundColor Green
 
-# ---- 5. 桌面快捷方式 ----
+# ---- 5. 桌面快捷方式(经 VBS 静默启动,控制台零闪现) ----
+# 直接指向 powershell.exe -WindowStyle Hidden 仍会先创建再隐藏控制台窗口,启动瞬间
+# 在任务栏/屏幕上闪一下。改用 wscript //B //Nologo 运行一行式 VBS:
+# WScript.Shell.Run "...", 0 —— 0 = 隐藏窗口,powershell 从一开始就没有可见窗口。
+function Write-SilentLauncher([string]$vbsPath, [string]$scriptPath) {
+    # 与用户侧已验证的 bodyguard_silent.vbs 同款结构:
+    #   Set WshShell = CreateObject("WScript.Shell")   <- WScript 对象本身没有 .Shell,
+    #   WshShell.Run "powershell.exe ... -File ""path""", 0, True
+    # 直接写 WScript.Shell.Run 会报「对象不支持此属性或方法」(800A01B6)。
+    # 第三参 True = 等脚本退出:wscript 常驻任务该等;GUI 启动器用 False 不阻塞。
+    # 0 = 隐藏窗口,powershell 从一开始就没有可见控制台。
+    $q = [string][char]34
+    $lines = @(
+        'Set WshShell = CreateObject(' + $q + 'WScript.Shell' + $q + ')',
+        'WshShell.Run ' + $q + 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File ' + $q + $q + $scriptPath + $q + $q + $q + ', 0, True'
+    )
+    [System.IO.File]::WriteAllLines($vbsPath, $lines, (New-Object System.Text.UTF8Encoding($false)))
+}
+$guiVbs = Join-Path $BASE 'gui_silent.vbs'
+Write-SilentLauncher $guiVbs (Join-Path $BASE 'SwitcherUI.ps1')
 $ws = New-Object -ComObject WScript.Shell
 $sc = $ws.CreateShortcut("$env:USERPROFILE\Desktop\Claude切换器.lnk")
-$sc.TargetPath = "powershell.exe"
-$sc.Arguments = "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$BASE\SwitcherUI.ps1`""
+$sc.TargetPath = "wscript.exe"
+$sc.Arguments = '//B //Nologo "' + $guiVbs + '"'
 $sc.WorkingDirectory = $BASE
 $sc.Save()
 Write-Host "[OK] 桌面快捷方式已创建" -ForegroundColor Green
@@ -318,7 +337,11 @@ Clear-DnsClientCache
 Write-Host "[OK] 时区已锁定 / IPv6 已关闭 / DNS 缓存已刷新" -ForegroundColor Green
 
 # ---- 8. 注册保镖计划任务(禁用默认72小时超时与电池停机限制,异常退出自动拉起) ----
-$action   = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$BASE\claude-bodyguard.ps1`""
+# 与桌面快捷方式同理:计划任务直接跑 powershell -WindowStyle Hidden 仍会在登录瞬间
+# 闪一个控制台窗口;改用 VBS 静默启动器(wscript 本身没有窗口)。
+$bgVbs = Join-Path $BASE 'bodyguard_silent.vbs'
+Write-SilentLauncher $bgVbs (Join-Path $BASE 'claude-bodyguard.ps1')
+$action   = New-ScheduledTaskAction -Execute 'wscript.exe' -Argument ('//B //Nologo "' + $bgVbs + '"')
 $trigger  = New-ScheduledTaskTrigger -AtLogOn
 $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew
 Register-ScheduledTask -TaskName 'ClaudeBodyguard' -Action $action -Trigger $trigger -Settings $settings -Force | Out-Null

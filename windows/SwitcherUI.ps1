@@ -870,7 +870,19 @@ $win.FindName('BtnUpdate').Add_Click({
         if ($kv['STATUS'] -eq 'updated') {
             Set-UpdateText '更新完成，正在重启界面' '#FF22C55E'; Write-UpdateCache 'latest' ([string]$kv['LATEST'])
             if ($script:checkJob) { Stop-Job $script:checkJob -ErrorAction SilentlyContinue; Remove-Job $script:checkJob -Force -ErrorAction SilentlyContinue; $script:checkJob = $null }
-            Start-Process powershell -WindowStyle Hidden -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File',('"' + "$BASE\SwitcherUI.ps1" + '"'); $win.Close()
+            # 经 VBS 静默重启:与桌面快捷方式同一启动器,升级重启时不闪控制台窗口
+            # (Start-Process powershell -WindowStyle Hidden 仍会先创建再隐藏窗口)。
+            # VBS 必须用 CreateObject("WScript.Shell") —— WScript 对象本身没有 .Shell。
+            $guiVbs = Join-Path $BASE 'gui_silent.vbs'
+            if (-not (Test-Path -LiteralPath $guiVbs)) {
+                $q = [string][char]34
+                $vbs = @(
+                    'Set WshShell = CreateObject(' + $q + 'WScript.Shell' + $q + ')',
+                    'WshShell.Run ' + $q + 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File ' + $q + $q + (Join-Path $BASE 'SwitcherUI.ps1') + $q + $q + $q + ', 0, False'
+                )
+                [System.IO.File]::WriteAllLines($guiVbs, $vbs, (New-Object System.Text.UTF8Encoding($false)))
+            }
+            Start-Process wscript -ArgumentList '//B','//Nologo',('"' + $guiVbs + '"'); $win.Close()
         } elseif ($kv['STATUS'] -eq 'latest') { $win.FindName('BtnUpdate').IsEnabled = $true; $win.FindName('BtnLater').IsEnabled = $true; $win.FindName('BtnCheckUpdate').IsEnabled = $true; Show-UpdateNote '已是最新版本' $false; Write-UpdateCache 'latest' ([string]$kv['LATEST']) }
         else { Set-UpdateText ("更新失败：" + $(if ($kv['MESSAGE']) { $kv['MESSAGE'] } else { '更新失败，请稍后重试' })) '#FFF87171'; $win.FindName('BtnUpdate').IsEnabled = $true; $win.FindName('BtnLater').IsEnabled = $true; $win.FindName('BtnCheckUpdate').IsEnabled = $true }
     }); $script:updateTimer.Start()
