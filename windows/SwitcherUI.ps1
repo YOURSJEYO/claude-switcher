@@ -428,8 +428,21 @@ function Invoke-Core([string[]]$coreArgs) {
     $script:lastCoreExit = 1
     if ($PSVersionTable.PSVersion.Major -ge 7) { $PSNativeCommandArgumentPassing = 'Legacy' }
     $quotedArgs = @($coreArgs | ForEach-Object { Quote-UiArgument ([string]$_) })
-    $out = & powershell -NoProfile -ExecutionPolicy Bypass -File $CORE @quotedArgs 2>$null
-    $script:lastCoreExit = $LASTEXITCODE
+    # 核心脚本把 stdout 设成 UTF-8 再写输出(JSON 里含中文检查项名)。GUI 由托盘、
+    # 计划任务或双击启动时,父进程控制台是系统默认代码页(中文 Windows 是 GBK/936),
+    # 用 GBK 去解 UTF-8 字节会把「生态可达性」这类中文解成乱码,ConvertFrom-Json
+    # 直接失败,弹「检查设置格式无效」。调用子进程期间把父进程 OutputEncoding 临时
+    # 切成 UTF-8,读完恢复 —— 和核心脚本读 sqlite/python 输出前设 UTF-8 是同一套约定。
+    $prevEnc = $null
+    try { $prevEnc = [Console]::OutputEncoding } catch {}
+    try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
+    $out = $null
+    try {
+        $out = & powershell -NoProfile -ExecutionPolicy Bypass -File $CORE @quotedArgs 2>$null
+        $script:lastCoreExit = $LASTEXITCODE
+    } finally {
+        if ($null -ne $prevEnc) { try { [Console]::OutputEncoding = $prevEnc } catch {} }
+    }
     return ($out | Out-String).Trim()
 }
 function Quote-UiArgument([string]$Argument) {
