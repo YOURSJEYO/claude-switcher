@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import Darwin
 import UniformTypeIdentifiers
 
 // MARK: - 模型
@@ -32,6 +33,773 @@ enum OfficialReleaseReminder {
 
     static func markSeen(in defaults: UserDefaults) {
         defaults.set(true, forKey: seenKey)
+    }
+}
+
+// MARK: - 空闲自动退出（Claude 桌面版）
+
+enum IdleAutoQuitOption: Int, CaseIterable, Identifiable {
+    case off = 0
+    case minutes5 = 5
+    case minutes10 = 10
+    case minutes30 = 30
+
+    var id: Int { rawValue }
+    var isEnabled: Bool { self != .off }
+    var timeoutSeconds: TimeInterval { TimeInterval(rawValue * 60) }
+
+    var label: String {
+        switch self {
+        case .off: return "关闭"
+        case .minutes5: return "5 分钟"
+        case .minutes10: return "10 分钟"
+        case .minutes30: return "30 分钟"
+        }
+    }
+}
+
+enum IdleAutoQuitSettings {
+    static let minutesKey = "idleAutoQuitMinutes.v1"
+
+    static func load(from defaults: UserDefaults) -> IdleAutoQuitOption {
+        let raw = defaults.integer(forKey: minutesKey)
+        return IdleAutoQuitOption(rawValue: raw) ?? .off
+    }
+
+    static func save(_ option: IdleAutoQuitOption, to defaults: UserDefaults) {
+        defaults.set(option.rawValue, forKey: minutesKey)
+    }
+}
+
+struct ClaudeProcessUsage: Equatable {
+    /// 进程累计 CPU 时间（纳秒，user + system）
+    let cpuTimeNs: UInt64
+    /// 进程累计磁盘写入字节数
+    let diskWriteBytes: UInt64
+    /// 是否属于 Claude.app 外部衍生的工作子进程（非 Electron 本体与内置 Helper）
+    let isExternalChild: Bool
+}
+
+struct ClaudeActivitySnapshot: Equatable {
+    /// Claude 桌面版主进程 PID；nil 表示未运行
+    let mainPID: pid_t?
+    /// Claude 桌面版是否为当前前台应用
+    let isFrontmost: Bool
+    /// 距离上次系统键鼠交互（按键、鼠标点击、滚轮，不含纯鼠标移动）的最小秒数
+    let secondsSinceLastHIDInput: TimeInterval?
+    /// Claude 桌面版进程树各 PID 的资源占用快照
+    let processTree: [pid_t: ClaudeProcessUsage]
+
+    var isRunning: Bool { mainPID != nil }
+
+    static let notRunning = ClaudeActivitySnapshot(
+        mainPID: nil, isFrontmost: false, secondsSinceLastHIDInput: nil, processTree: [:]
+    )
+}
+
+enum IdleAutoQuitState: Equatable {
+    case disabled
+    case waitingForClaude
+    case activeSession
+    case countingDown(remainingSeconds: Int)
+    case quitting
+    case deferred
+    case quitTimedOut
+}
+
+protocol ClaudeActivityProbing: AnyObject {
+    /// 启动 Claude 启停、窗口激活与系统唤醒监听（幂等）
+    func startLifecycleMonitors(
+        onInteraction: @escaping () -> Void,
+        onClaudeLaunched: @escaping () -> Void,
+        onClaudeTerminated: @escaping () -> Void,
+        onSystemWake: @escaping () -> Void
+    )
+    /// 按需启停全局鼠标点击/滚轮监听（仅在 Claude 桌面版运行期间挂载，无需辅助功能权限）
+    func setPointerMonitorActive(_ active: Bool)
+    /// 卸载全部系统监听器
+    func stopAllMonitors()
+    /// 异步采样 Claude 桌面版运行态、前台态、键鼠空闲秒数及进程树资源
+    func sample(completion: @escaping (ClaudeActivitySnapshot) -> Void)
+    /// 向当前运行中的 Claude 桌面版发起温和退出（绝不强杀，不触碰 Claude Code CLI）
+    func requestGracefulQuit() -> Bool
+}
+
+final class SystemClaudeActivityProbe: ClaudeActivityProbing {
+    static let claudeBundleID = "com.anthropic.claudefordesktop"
+    static let claudeExecutablePath = "/Applications/Claude.app/Contents/MacOS/Claude"
+
+    private let sampleQueue = DispatchQueue(label: "claude-switcher.idle-monitor", qos: .utility)
+    private var workspaceObservers: [NSObjectProtocol] = []
+    private var pointerMonitor: Any?
+    private var onInteractionCallback: (() -> Void)?
+
+    private static let timebaseInfo: mach_timebase_info_data_t = {
+        var info = mach_timebase_info_data_t()
+        mach_timebase_info(&info)
+        return info
+    }()
+
+    deinit {
+        stopAllMonitors()
+    }
+
+    static func isClaudeDesktop(_ app: NSRunningApplication) -> Bool {
+        if app.bundleIdentifier == claudeBundleID {
+            return true
+        }
+        return app.executableURL?.path == claudeExecutablePath
+    }
+
+    static func runningClaudeDesktopApps() -> [NSRunningApplication] {
+        var seen = Set<pid_t>()
+        var result: [NSRunningApplication] = []
+        for app in NSRunningApplication.runningApplications(withBundleIdentifier: claudeBundleID) {
+            if !app.isTerminated, seen.insert(app.processIdentifier).inserted {
+                result.append(app)
+            }
+        }
+        for app in NSWorkspace.shared.runningApplications {
+            if !app.isTerminated, isClaudeDesktop(app), seen.insert(app.processIdentifier).inserted {
+                result.append(app)
+            }
+        }
+        return result
+    }
+
+    func startLifecycleMonitors(
+        onInteraction: @escaping () -> Void,
+        onClaudeLaunched: @escaping () -> Void,
+        onClaudeTerminated: @escaping () -> Void,
+        onSystemWake: @escaping () -> Void
+    ) {
+        onInteractionCallback = onInteraction
+        guard workspaceObservers.isEmpty else { return }
+        let center = NSWorkspace.shared.notificationCenter
+
+        let activateObserver = center.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { notification in
+            guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                  Self.isClaudeDesktop(app) else { return }
+            onInteraction()
+        }
+
+        let launchObserver = center.addObserver(
+            forName: NSWorkspace.didLaunchApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { notification in
+            guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                  Self.isClaudeDesktop(app) else { return }
+            onClaudeLaunched()
+        }
+
+        let terminateObserver = center.addObserver(
+            forName: NSWorkspace.didTerminateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { notification in
+            guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                  Self.isClaudeDesktop(app) else { return }
+            onClaudeTerminated()
+        }
+
+        let wakeObserver = center.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            onSystemWake()
+        }
+
+        workspaceObservers = [activateObserver, launchObserver, terminateObserver, wakeObserver]
+    }
+
+    func setPointerMonitorActive(_ active: Bool) {
+        if !active {
+            if let monitor = pointerMonitor {
+                NSEvent.removeMonitor(monitor)
+                pointerMonitor = nil
+            }
+            return
+        }
+        guard pointerMonitor == nil else { return }
+        // 仅监听鼠标点击与滚轮，无需辅助功能/输入监控权限，避免 ad-hoc 重签名反复弹窗。
+        let mask: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel]
+        pointerMonitor = NSEvent.addGlobalMonitorForEvents(matching: mask) { [weak self] _ in
+            guard let self = self else { return }
+            if self.isPointerEventTargetingClaude() {
+                self.onInteractionCallback?()
+            }
+        }
+    }
+
+    func stopAllMonitors() {
+        setPointerMonitorActive(false)
+        let center = NSWorkspace.shared.notificationCenter
+        for observer in workspaceObservers {
+            center.removeObserver(observer)
+        }
+        workspaceObservers.removeAll()
+        onInteractionCallback = nil
+    }
+
+    func sample(completion: @escaping (ClaudeActivitySnapshot) -> Void) {
+        let apps = Self.runningClaudeDesktopApps()
+        guard let primary = apps.first else {
+            completion(.notRunning)
+            return
+        }
+        let mainPID = primary.processIdentifier
+        let rootPIDs = apps.map(\.processIdentifier)
+        let bundlePrefix = Self.appBundlePrefix(for: primary)
+        let isFrontmost = NSWorkspace.shared.frontmostApplication.map(Self.isClaudeDesktop) ?? false
+        let hidIdle = isFrontmost ? Self.secondsSinceLastHIDInput() : nil
+
+        sampleQueue.async {
+            let tree = Self.sampleProcessTree(rootPIDs: rootPIDs, appBundlePrefix: bundlePrefix)
+            let snapshot = ClaudeActivitySnapshot(
+                mainPID: mainPID,
+                isFrontmost: isFrontmost,
+                secondsSinceLastHIDInput: hidIdle,
+                processTree: tree
+            )
+            DispatchQueue.main.async {
+                completion(snapshot)
+            }
+        }
+    }
+
+    func requestGracefulQuit() -> Bool {
+        let apps = Self.runningClaudeDesktopApps()
+        guard !apps.isEmpty else { return false }
+        var requested = false
+        for app in apps {
+            if app.terminate() {
+                requested = true
+            }
+        }
+        return requested
+    }
+
+    private func isPointerEventTargetingClaude() -> Bool {
+        let apps = Self.runningClaudeDesktopApps()
+        guard !apps.isEmpty else { return false }
+        if let front = NSWorkspace.shared.frontmostApplication, Self.isClaudeDesktop(front) {
+            return true
+        }
+        let claudePIDs = Set(apps.map(\.processIdentifier))
+        guard let primaryHeight = NSScreen.screens.first?.frame.height else { return false }
+        let mouse = NSEvent.mouseLocation
+        let cgPoint = CGPoint(x: mouse.x, y: primaryHeight - mouse.y)
+        guard let infoList = CGWindowListCopyWindowInfo(
+            [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID
+        ) as? [[String: Any]] else {
+            return false
+        }
+        // 按系统 Z-order 从顶到底找鼠标下方最顶层的普通应用窗口，避免穿透遮挡误判。
+        for window in infoList {
+            let layer = (window[kCGWindowLayer as String] as? NSNumber)?.intValue ?? -1
+            guard layer == 0 else { continue }
+            let alpha = (window[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1.0
+            guard alpha > 0 else { continue }
+            guard let boundsDict = window[kCGWindowBounds as String] as? NSDictionary,
+                  let bounds = CGRect(dictionaryRepresentation: boundsDict),
+                  bounds.contains(cgPoint) else { continue }
+            let ownerPID = pid_t((window[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value ?? -1)
+            return claudePIDs.contains(ownerPID)
+        }
+        return false
+    }
+
+    private static func appBundlePrefix(for app: NSRunningApplication) -> String? {
+        if let path = app.bundleURL?.standardizedFileURL.path, !path.isEmpty {
+            return path.hasSuffix("/") ? path : path + "/"
+        }
+        if let execPath = app.executableURL?.standardizedFileURL.path,
+           let range = execPath.range(of: ".app/") {
+            return String(execPath[..<range.upperBound])
+        }
+        return nil
+    }
+
+    static func secondsSinceLastHIDInput() -> TimeInterval? {
+        let eventTypes: [CGEventType] = [
+            .keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel,
+        ]
+        var minimum: TimeInterval?
+        for type in eventTypes {
+            let value = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: type)
+            guard value.isFinite, value >= 0 else { continue }
+            minimum = minimum.map { min($0, value) } ?? value
+        }
+        return minimum
+    }
+
+    static func machTicksToNanoseconds(_ ticks: UInt64) -> UInt64 {
+        let numer = UInt64(timebaseInfo.numer)
+        let denom = UInt64(timebaseInfo.denom)
+        guard denom > 0 else { return ticks }
+        if numer == denom { return ticks }
+        let (q, r) = ticks.quotientAndRemainder(dividingBy: denom)
+        let (high, overflow) = q.multipliedReportingOverflow(by: numer)
+        if overflow { return UInt64.max }
+        let (total, addOverflow) = high.addingReportingOverflow((r * numer) / denom)
+        return addOverflow ? UInt64.max : total
+    }
+
+    static func sampleProcessTree(rootPIDs: [pid_t], appBundlePrefix: String?) -> [pid_t: ClaudeProcessUsage] {
+        guard !rootPIDs.isEmpty else { return [:] }
+        let currentUID = getuid()
+        let estimated = proc_listallpids(nil, 0)
+        guard estimated > 0 else { return [:] }
+        let capacity = Int(estimated) + 64
+        var allPIDs = [pid_t](repeating: 0, count: capacity)
+        let byteSize = Int32(capacity * MemoryLayout<pid_t>.stride)
+        let count = Int(proc_listallpids(&allPIDs, byteSize))
+        guard count > 0 else { return [:] }
+
+        var childrenByParent: [pid_t: [pid_t]] = [:]
+        var bsdInfo = proc_bsdinfo()
+        let bsdSize = Int32(MemoryLayout<proc_bsdinfo>.stride)
+        let actualCount = min(count, allPIDs.count)
+        for i in 0..<actualCount {
+            let pid = allPIDs[i]
+            guard pid > 0 else { continue }
+            let ret = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsdInfo, bsdSize)
+            guard ret == bsdSize, bsdInfo.pbi_uid == currentUID else { continue }
+            let ppid = pid_t(bsdInfo.pbi_ppid)
+            childrenByParent[ppid, default: []].append(pid)
+        }
+
+        // 从 Claude 主进程出发广度优先遍历整棵进程树（含 Helper 与衍生工具子进程）。
+        var treePIDs = Set<pid_t>()
+        var queue: [pid_t] = []
+        for root in rootPIDs where root > 0 && treePIDs.insert(root).inserted {
+            queue.append(root)
+        }
+        var cursor = 0
+        while cursor < queue.count {
+            let pid = queue[cursor]
+            cursor += 1
+            for child in childrenByParent[pid] ?? [] where treePIDs.insert(child).inserted {
+                queue.append(child)
+            }
+        }
+
+        let rootSet = Set(rootPIDs)
+        var result: [pid_t: ClaudeProcessUsage] = [:]
+        var pathBuffer = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+        for pid in treePIDs {
+            var rusage = rusage_info_v4()
+            let rc = withUnsafeMutablePointer(to: &rusage) { ptr in
+                ptr.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) {
+                    proc_pid_rusage(pid, RUSAGE_INFO_V4, $0)
+                }
+            }
+            guard rc == 0 else { continue }
+            let totalTicks = rusage.ri_user_time &+ rusage.ri_system_time
+            let cpuNs = machTicksToNanoseconds(totalTicks)
+            let diskWrite = rusage.ri_diskio_byteswritten
+            let externalChild: Bool
+            if rootSet.contains(pid) {
+                externalChild = false
+            } else {
+                pathBuffer.withUnsafeMutableBytes { raw in
+                    _ = raw.initializeMemory(as: UInt8.self, repeating: 0)
+                }
+                let pathLen = proc_pidpath(pid, &pathBuffer, UInt32(pathBuffer.count - 1))
+                let path = pathLen > 0 ? String(cString: pathBuffer) : ""
+                externalChild = isExternalWorkingChild(path: path, appBundlePrefix: appBundlePrefix)
+            }
+            result[pid] = ClaudeProcessUsage(
+                cpuTimeNs: cpuNs,
+                diskWriteBytes: diskWrite,
+                isExternalChild: externalChild
+            )
+        }
+        return result
+    }
+
+    static func isExternalWorkingChild(path: String, appBundlePrefix: String?) -> Bool {
+        guard !path.isEmpty else { return false }
+        if let prefix = appBundlePrefix, path.hasPrefix(prefix) {
+            return false
+        }
+        if path.contains("/Claude.app/Contents/") {
+            return false
+        }
+        return true
+    }
+}
+
+final class IdleAutoQuitMonitor {
+    private let defaults: UserDefaults
+    private let probe: ClaudeActivityProbing
+    private let nowProvider: () -> Date
+    private let canAutoQuit: () -> Bool
+    private let pollInterval: TimeInterval
+    private let cpuActiveRatioThreshold: Double
+    private let diskWriteActiveBytesThreshold: UInt64
+    private let wakeGraceSeconds: TimeInterval
+    private let quitVerifyTimeout: TimeInterval
+
+    private(set) var option: IdleAutoQuitOption
+    private(set) var state: IdleAutoQuitState = .disabled
+    private(set) var lastAutoQuitSummary = ""
+
+    private var timer: Timer?
+    private var running = false
+    private var sampleGeneration: UInt64 = 0
+    private var trackedMainPID: pid_t?
+    private var lastProcessTree: [pid_t: ClaudeProcessUsage] = [:]
+    private var lastSampleAt: Date?
+    private var lastActivityAt: Date?
+    private var quitStartedAt: Date?
+
+    var onChange: (() -> Void)?
+
+    private static let timeFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm"
+        return formatter
+    }()
+
+    init(
+        defaults: UserDefaults = .standard,
+        probe: ClaudeActivityProbing = SystemClaudeActivityProbe(),
+        nowProvider: @escaping () -> Date = Date.init,
+        canAutoQuit: @escaping () -> Bool,
+        pollInterval: TimeInterval = 5.0,
+        cpuActiveRatioThreshold: Double = 0.06,
+        diskWriteActiveBytesThreshold: UInt64 = 64 * 1024,
+        wakeGraceSeconds: TimeInterval = 30.0,
+        quitVerifyTimeout: TimeInterval = 15.0
+    ) {
+        self.defaults = defaults
+        self.probe = probe
+        self.nowProvider = nowProvider
+        self.canAutoQuit = canAutoQuit
+        self.pollInterval = pollInterval
+        self.cpuActiveRatioThreshold = cpuActiveRatioThreshold
+        self.diskWriteActiveBytesThreshold = diskWriteActiveBytesThreshold
+        self.wakeGraceSeconds = wakeGraceSeconds
+        self.quitVerifyTimeout = quitVerifyTimeout
+        self.option = IdleAutoQuitSettings.load(from: defaults)
+        self.state = self.option.isEnabled ? .waitingForClaude : .disabled
+    }
+
+    deinit {
+        stop()
+    }
+
+    var statusLine: String {
+        guard option.isEnabled else { return "" }
+        switch state {
+        case .disabled:
+            return ""
+        case .waitingForClaude:
+            return "空闲自动退出：\(option.label)（等待 Claude 启动）"
+        case .activeSession:
+            return "空闲自动退出：\(option.label)（检测到活动）"
+        case .countingDown(let remaining):
+            return "空闲自动退出：\(option.label)（剩余 \(Self.formatRemaining(remaining))）"
+        case .quitting:
+            return "空闲自动退出：正在温和退出 Claude…"
+        case .deferred:
+            return "空闲自动退出：\(option.label)（切换器忙碌，暂缓退出）"
+        case .quitTimedOut:
+            return "空闲自动退出：Claude 未响应退出，下个周期重试"
+        }
+    }
+
+    static func formatRemaining(_ seconds: Int) -> String {
+        let clamped = max(1, seconds)
+        if clamped < 60 {
+            return "\(clamped) 秒"
+        }
+        let minutes = clamped / 60
+        let secs = clamped % 60
+        if secs == 0 {
+            return "\(minutes) 分钟"
+        }
+        return "\(minutes) 分 \(secs) 秒"
+    }
+
+    func startIfEnabled() {
+        guard option.isEnabled else { return }
+        startMonitoring()
+    }
+
+    func setOption(_ newOption: IdleAutoQuitOption) {
+        IdleAutoQuitSettings.save(newOption, to: defaults)
+        option = newOption
+        if !newOption.isEnabled {
+            lastAutoQuitSummary = ""
+            stop()
+            state = .disabled
+            notifyChange()
+            return
+        }
+        // 启用或切换档位时从当前时刻重新计时，避免将旧空闲时间直接套用更短阈值导致误退。
+        let now = nowProvider()
+        quitStartedAt = nil
+        if trackedMainPID != nil {
+            lastActivityAt = now
+            state = .countingDown(remainingSeconds: Int(newOption.timeoutSeconds))
+        } else {
+            state = .waitingForClaude
+        }
+        startMonitoring()
+        notifyChange()
+    }
+
+    func stop() {
+        running = false
+        sampleGeneration &+= 1
+        timer?.invalidate()
+        timer = nil
+        probe.stopAllMonitors()
+        resetTracking()
+    }
+
+    func recordInteraction(at time: Date? = nil) {
+        guard option.isEnabled else { return }
+        let now = time ?? nowProvider()
+        lastActivityAt = lastActivityAt.map { max($0, now) } ?? now
+        if state == .quitting {
+            // 用户在温和退出等待期间重新点击或激活 Claude，立即取消本次等待并恢复计时。
+            quitStartedAt = nil
+        }
+        if trackedMainPID != nil {
+            state = .activeSession
+            notifyChange()
+        }
+    }
+
+    func handleSystemWake(at time: Date? = nil) {
+        guard option.isEnabled, trackedMainPID != nil else { return }
+        let now = time ?? nowProvider()
+        // 系统唤醒后至少预留一段缓冲，避免合盖唤醒瞬间误关闭桌面端。
+        let minActivityForGrace = now.addingTimeInterval(-(option.timeoutSeconds - min(wakeGraceSeconds, option.timeoutSeconds)))
+        if let last = lastActivityAt {
+            if last < minActivityForGrace {
+                lastActivityAt = minActivityForGrace
+            }
+        } else {
+            lastActivityAt = now
+        }
+        lastSampleAt = now
+        let remaining = max(1, Int(ceil(option.timeoutSeconds - max(0, now.timeIntervalSince(lastActivityAt ?? now)))))
+        if state != .quitting {
+            state = .countingDown(remainingSeconds: remaining)
+            notifyChange()
+        }
+    }
+
+    func handleClaudeTerminated(at time: Date? = nil) {
+        guard option.isEnabled else { return }
+        let now = time ?? nowProvider()
+        if state == .quitting {
+            recordAutoQuitCompleted(at: now)
+        }
+        probe.setPointerMonitorActive(false)
+        resetTracking()
+        state = .waitingForClaude
+        notifyChange()
+    }
+
+    func pollNow() {
+        guard running, option.isEnabled else { return }
+        sampleGeneration &+= 1
+        let expectedGeneration = sampleGeneration
+        probe.sample { [weak self] snapshot in
+            guard let self = self, self.running, self.option.isEnabled,
+                  self.sampleGeneration == expectedGeneration else { return }
+            self.evaluate(snapshot: snapshot, now: self.nowProvider())
+        }
+    }
+
+    func evaluate(snapshot: ClaudeActivitySnapshot, now: Date) {
+        guard option.isEnabled else {
+            state = .disabled
+            notifyChange()
+            return
+        }
+
+        guard let mainPID = snapshot.mainPID else {
+            if state == .quitting {
+                recordAutoQuitCompleted(at: now)
+            }
+            probe.setPointerMonitorActive(false)
+            resetTracking()
+            state = .waitingForClaude
+            notifyChange()
+            return
+        }
+
+        probe.setPointerMonitorActive(true)
+
+        // 首次观测到运行实例，或 Claude 重启更换了主 PID：重新建立资源基线并从现在起计满周期。
+        if trackedMainPID != mainPID {
+            trackedMainPID = mainPID
+            lastProcessTree = snapshot.processTree
+            lastSampleAt = now
+            lastActivityAt = now
+            quitStartedAt = nil
+            state = .countingDown(remainingSeconds: Int(option.timeoutSeconds))
+            notifyChange()
+            return
+        }
+
+        // 正在等待温和退出确认。
+        if state == .quitting {
+            if snapshot.isFrontmost, let hidIdle = snapshot.secondsSinceLastHIDInput,
+               let started = quitStartedAt {
+                let estimatedInputAt = now.addingTimeInterval(-hidIdle)
+                if estimatedInputAt > started.addingTimeInterval(0.5) {
+                    quitStartedAt = nil
+                    lastProcessTree = snapshot.processTree
+                    lastSampleAt = now
+                    lastActivityAt = min(now, estimatedInputAt)
+                    state = .activeSession
+                    notifyChange()
+                    return
+                }
+            }
+            if let started = quitStartedAt, now.timeIntervalSince(started) >= quitVerifyTimeout {
+                // 温和退出超时：绝不强杀，退回冷却并在下个完整空闲周期再尝试。
+                quitStartedAt = nil
+                lastProcessTree = snapshot.processTree
+                lastSampleAt = now
+                lastActivityAt = now
+                state = .quitTimedOut
+                notifyChange()
+            }
+            return
+        }
+
+        var activityDetected = false
+
+        // 1) 前台窗口内的键鼠交互（利用系统事件时间戳差，无需输入监控权限）。
+        if snapshot.isFrontmost, let hidIdle = snapshot.secondsSinceLastHIDInput {
+            let estimatedInputAt = now.addingTimeInterval(-hidIdle)
+            let baseline = lastActivityAt ?? now
+            if estimatedInputAt > baseline.addingTimeInterval(0.5) {
+                lastActivityAt = max(baseline, min(now, estimatedInputAt))
+                activityDetected = true
+            }
+        }
+
+        // 2) 进行中会话启发式检测：按单 PID 统计进程树 CPU / 磁盘写入增量及新增外部工作子进程。
+        if let prevSampleAt = lastSampleAt {
+            let deltaWall = now.timeIntervalSince(prevSampleAt)
+            if deltaWall > 0.1 {
+                var deltaCPUNs: UInt64 = 0
+                var deltaDiskBytes: UInt64 = 0
+                var spawnedExternalChild = false
+
+                for (pid, usage) in snapshot.processTree {
+                    if let prev = lastProcessTree[pid] {
+                        if usage.cpuTimeNs > prev.cpuTimeNs {
+                            deltaCPUNs &+= (usage.cpuTimeNs - prev.cpuTimeNs)
+                        }
+                        if usage.diskWriteBytes > prev.diskWriteBytes {
+                            deltaDiskBytes &+= (usage.diskWriteBytes - prev.diskWriteBytes)
+                        }
+                    } else {
+                        deltaCPUNs &+= usage.cpuTimeNs
+                        deltaDiskBytes &+= usage.diskWriteBytes
+                        if usage.isExternalChild {
+                            spawnedExternalChild = true
+                        }
+                    }
+                }
+
+                let cpuRatio = (Double(deltaCPUNs) / 1_000_000_000.0) / deltaWall
+                if spawnedExternalChild
+                    || cpuRatio >= cpuActiveRatioThreshold
+                    || deltaDiskBytes >= diskWriteActiveBytesThreshold {
+                    lastActivityAt = now
+                    activityDetected = true
+                }
+            }
+        }
+
+        lastProcessTree = snapshot.processTree
+        lastSampleAt = now
+
+        if activityDetected {
+            state = .activeSession
+            notifyChange()
+            return
+        }
+
+        let anchor = lastActivityAt ?? now
+        let elapsed = max(0, now.timeIntervalSince(anchor))
+        let remaining = option.timeoutSeconds - elapsed
+        if remaining > 0 {
+            state = .countingDown(remainingSeconds: Int(ceil(remaining)))
+            notifyChange()
+            return
+        }
+
+        guard canAutoQuit() else {
+            state = .deferred
+            notifyChange()
+            return
+        }
+
+        if probe.requestGracefulQuit() {
+            quitStartedAt = now
+            state = .quitting
+            notifyChange()
+        } else {
+            // 未能发出退出请求，重置倒计时避免高频重试。
+            lastActivityAt = now
+            state = .quitTimedOut
+            notifyChange()
+        }
+    }
+
+    private func startMonitoring() {
+        guard !running else {
+            pollNow()
+            return
+        }
+        running = true
+        probe.startLifecycleMonitors(
+            onInteraction: { [weak self] in self?.recordInteraction() },
+            onClaudeLaunched: { [weak self] in self?.pollNow() },
+            onClaudeTerminated: { [weak self] in self?.handleClaudeTerminated() },
+            onSystemWake: { [weak self] in self?.handleSystemWake() }
+        )
+        let scheduled = Timer(timeInterval: pollInterval, repeats: true) { [weak self] _ in
+            self?.pollNow()
+        }
+        RunLoop.main.add(scheduled, forMode: .common)
+        timer = scheduled
+        pollNow()
+    }
+
+    private func recordAutoQuitCompleted(at now: Date) {
+        let clock = Self.timeFormatter.string(from: now)
+        lastAutoQuitSummary = "上次自动退出：\(clock)（空闲 \(option.label)）"
+    }
+
+    private func resetTracking() {
+        trackedMainPID = nil
+        lastProcessTree = [:]
+        lastSampleAt = nil
+        lastActivityAt = nil
+        quitStartedAt = nil
+    }
+
+    private func notifyChange() {
+        onChange?()
     }
 }
 
@@ -106,6 +874,10 @@ final class VM: ObservableObject {
     @Published var activeNotice: NoticePage?
     @Published var showFingerprint = false
     @Published var showAIPrompt = false
+    @Published private(set) var idleAutoQuitOption: IdleAutoQuitOption = .off
+    @Published private(set) var idleAutoQuitState: IdleAutoQuitState = .disabled
+    @Published private(set) var idleAutoQuitStatusLine = ""
+    @Published private(set) var lastAutoQuitSummary = ""
 
     static let optionalChecks: [(key: String, label: String)] = [
         ("IP一致", "IP 与上次一致"),
@@ -137,14 +909,52 @@ final class VM: ObservableObject {
     private var checkingUpdate = false
     private var hideAfterSwitch: DispatchWorkItem?
     var onSwitchCompleted: (() -> Void)?
+    private(set) var idleAutoQuitMonitor: IdleAutoQuitMonitor!
 
     init(core: String = NSHomeDirectory() + "/.local/bin/claude-switch.sh",
          checkTimeout: TimeInterval = 45, operationTimeout: TimeInterval = 180,
-         noticeDefaults: UserDefaults = .standard) {
+         noticeDefaults: UserDefaults = .standard,
+         activityProbe: ClaudeActivityProbing? = nil,
+         nowProvider: @escaping () -> Date = Date.init,
+         idlePollInterval: TimeInterval = 5.0) {
         self.core = core
         self.checkTimeout = checkTimeout
         self.operationTimeout = operationTimeout
         self.noticeDefaults = noticeDefaults
+        let probe = activityProbe ?? SystemClaudeActivityProbe()
+        self.idleAutoQuitMonitor = IdleAutoQuitMonitor(
+            defaults: noticeDefaults,
+            probe: probe,
+            nowProvider: nowProvider,
+            canAutoQuit: { [weak self] in
+                guard let self = self else { return false }
+                return self.canQuit && !self.isBusy
+            },
+            pollInterval: idlePollInterval
+        )
+        self.idleAutoQuitMonitor.onChange = { [weak self] in
+            self?.syncIdleAutoQuitState()
+        }
+        syncIdleAutoQuitState()
+    }
+
+    deinit {
+        idleAutoQuitMonitor?.stop()
+    }
+
+    private func syncIdleAutoQuitState() {
+        idleAutoQuitOption = idleAutoQuitMonitor.option
+        idleAutoQuitState = idleAutoQuitMonitor.state
+        idleAutoQuitStatusLine = idleAutoQuitMonitor.statusLine
+        lastAutoQuitSummary = idleAutoQuitMonitor.lastAutoQuitSummary
+    }
+
+    func setIdleAutoQuit(_ option: IdleAutoQuitOption) {
+        idleAutoQuitMonitor.setOption(option)
+    }
+
+    func stopIdleAutoQuitMonitoring() {
+        idleAutoQuitMonitor.stop()
     }
 
     var canQuit: Bool { !switchRequested && !isQuittingWithClaude && phase != .fixing && phase != .switching }
@@ -207,6 +1017,7 @@ final class VM: ObservableObject {
     func start() {
         guard !started else { return }
         started = true
+        idleAutoQuitMonitor.startIfEnabled()
         refresh()
     }
 
@@ -1204,6 +2015,35 @@ struct CheckSettingsView: View {
                             .padding(.vertical, 6)
                         }
 
+                        GroupBox("空闲自动退出（Claude 桌面版）") {
+                            VStack(alignment: .leading, spacing: 10) {
+                                Picker("无活动自动退出", selection: Binding(
+                                    get: { vm.idleAutoQuitOption },
+                                    set: { vm.setIdleAutoQuit($0) }
+                                )) {
+                                    ForEach(IdleAutoQuitOption.allCases) { option in
+                                        Text(option.label).tag(option)
+                                    }
+                                }
+                                .pickerStyle(.segmented)
+                                if !vm.idleAutoQuitStatusLine.isEmpty {
+                                    Text(vm.idleAutoQuitStatusLine)
+                                        .font(.caption)
+                                        .foregroundColor(ClaudeTheme.ink)
+                                }
+                                if !vm.lastAutoQuitSummary.isEmpty {
+                                    Text(vm.lastAutoQuitSummary)
+                                        .font(.caption2)
+                                        .foregroundColor(ClaudeTheme.muted)
+                                }
+                                Text("立即生效，仅在切换器常驻菜单栏运行期间监控 Claude 桌面版（不影响终端 Claude Code CLI）。连续无界面交互且未检测到会话进程活跃达到设定时长后温和退出；若常有超过 5 分钟的服务端静默等待任务，建议选择 10 或 30 分钟。")
+                                    .font(.caption2)
+                                    .foregroundColor(ClaudeTheme.muted)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            .padding(.vertical, 6)
+                        }
+
                         GroupBox("问题排查") {
                             VStack(alignment: .leading, spacing: 9) {
                                 Button("导出脱敏诊断日志…") { vm.exportDiagnostics() }
@@ -1602,6 +2442,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         vm.canQuit ? .terminateNow : .terminateCancel
     }
 
+    func applicationWillTerminate(_ notification: Notification) {
+        vm.stopIdleAutoQuitMonitoring()
+    }
+
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         showMainWindow()
         return false
@@ -1616,6 +2460,8 @@ struct MenuBarContent: View {
         Text("Claude 切换器")
         Text("当前账号：\(vm.current)")
         Text("最近检查：\(vm.lastCheckSummary)")
+        if !vm.idleAutoQuitStatusLine.isEmpty { Text(vm.idleAutoQuitStatusLine) }
+        if !vm.lastAutoQuitSummary.isEmpty { Text(vm.lastAutoQuitSummary) }
         if vm.phase == .fixing { Text("正在修复…") }
         if vm.phase == .switching { Text("正在切换账号…") }
         if vm.isQuittingWithClaude { Text("正在关闭 Claude…") }
@@ -1643,6 +2489,19 @@ struct MenuBarContent: View {
             vm.showSettingsSheet = true
         }
         .disabled(vm.hasPresentedSheet)
+        Menu("空闲自动退出：\(vm.idleAutoQuitOption.label)") {
+            ForEach(IdleAutoQuitOption.allCases) { option in
+                Button {
+                    vm.setIdleAutoQuit(option)
+                } label: {
+                    if vm.idleAutoQuitOption == option {
+                        Label(option.label, systemImage: "checkmark")
+                    } else {
+                        Text(option.label)
+                    }
+                }
+            }
+        }
         Button("导出诊断日志") { vm.exportDiagnostics() }
             .disabled(vm.settingsBusy || vm.hasPresentedSheet)
         Divider()

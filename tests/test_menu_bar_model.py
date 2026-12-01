@@ -18,6 +18,11 @@ SCENARIOS = (
     "checking_allows_quit", "hide_after_success", "reopen_cancels_hide",
     "window_lifecycle", "termination_guard", "status_badge_states",
     "quit_with_claude_success", "quit_with_claude_failure",
+    "idle_auto_quit_settings_persistence",
+    "idle_auto_quit_triggers_after_timeout_and_records_summary",
+    "idle_auto_quit_resets_on_ui_interaction_and_frontmost_input",
+    "idle_auto_quit_pauses_during_active_session_signals",
+    "idle_auto_quit_guards_busy_timeout_cancel_and_wake",
 )
 
 
