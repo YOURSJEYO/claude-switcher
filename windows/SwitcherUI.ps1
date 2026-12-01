@@ -849,7 +849,7 @@ function Start-UpdateCheck([bool]$manual) {
     if (-not $manual) { $cache = Read-UpdateCache; if (Test-UpdateCacheFresh $cache) { if ($cache.status -eq 'update_available' -and $cache.latest) { Show-UpdateAvailable ([string]$cache.latest); return }; if ($cache.status -eq 'dismissed') { return } } }
     if ($script:checkTimer) { $script:checkTimer.Stop(); $script:checkTimer = $null }
     $script:checkManual = $manual; if ($manual) { Show-UpdateChecking }
-    try { $script:checkJob = Start-Job -ScriptBlock { param($core) & powershell -NoProfile -ExecutionPolicy Bypass -File $core check-update 2>$null } -ArgumentList $CORE } catch { $script:checkJob = $null; if ($manual) { Show-UpdateNote ("检查更新失败：" + $_.Exception.Message) $true }; return }
+    try { $script:checkJob = Start-Job -ScriptBlock { param($core) try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}; & powershell -NoProfile -ExecutionPolicy Bypass -File $core check-update 2>$null } -ArgumentList $CORE } catch { $script:checkJob = $null; if ($manual) { Show-UpdateNote ("检查更新失败：" + $_.Exception.Message) $true }; return }
     $script:checkTimer = New-Object System.Windows.Threading.DispatcherTimer; $script:checkTimer.Interval = [TimeSpan]::FromMilliseconds(500)
     $script:checkTimer.Add_Tick({
         if (-not $script:checkJob) { $script:checkTimer.Stop(); return }
@@ -874,7 +874,7 @@ $win.FindName('BtnUpdate').Add_Click({
     if ($script:updateRunning -or $script:isBusy) { return }
     $script:updateRunning = $true; $win.FindName('BtnUpdate').IsEnabled = $false; $win.FindName('BtnLater').IsEnabled = $false; $win.FindName('BtnCheckUpdate').IsEnabled = $false
     if ($script:updateTimer) { $script:updateTimer.Stop(); $script:updateTimer = $null }; Set-UpdateText '正在下载并校验…' '#FFE0E7FF'
-    try { $script:updateJob = Start-Job -ScriptBlock { param($core) & powershell -NoProfile -ExecutionPolicy Bypass -File $core update-now 2>$null } -ArgumentList $CORE } catch { $script:updateRunning = $false; $win.FindName('BtnUpdate').IsEnabled = $true; $win.FindName('BtnLater').IsEnabled = $true; $win.FindName('BtnCheckUpdate').IsEnabled = $true; Set-UpdateText ("更新失败：" + $_.Exception.Message) '#FFF87171'; return }
+    try { $script:updateJob = Start-Job -ScriptBlock { param($core) try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}; & powershell -NoProfile -ExecutionPolicy Bypass -File $core update-now 2>$null } -ArgumentList $CORE } catch { $script:updateRunning = $false; $win.FindName('BtnUpdate').IsEnabled = $true; $win.FindName('BtnLater').IsEnabled = $true; $win.FindName('BtnCheckUpdate').IsEnabled = $true; Set-UpdateText ("更新失败：" + $_.Exception.Message) '#FFF87171'; return }
     $script:updateTimer = New-Object System.Windows.Threading.DispatcherTimer; $script:updateTimer.Interval = [TimeSpan]::FromMilliseconds(500)
     $script:updateTimer.Add_Tick({
         if (-not $script:updateJob) { $script:updateTimer.Stop(); return }; if ($script:updateJob.State -notin @('Completed','Failed','Stopped')) { return }

@@ -56,6 +56,13 @@ class WindowsOptionalLoggingStaticTests(unittest.TestCase):
         self.assertIn("Quote-UiArgument", body)
         self.assertIn("@quotedArgs", body)
         self.assertIn("$PSNativeCommandArgumentPassing = 'Legacy'", body)
+        self.assertIn("[Console]::OutputEncoding = [System.Text.Encoding]::UTF8", body)
+        self.assertIn("[Console]::OutputEncoding = $prevEnc", body)
+
+    def test_update_jobs_decode_core_utf8_output(self):
+        for cmd in ("check-update", "update-now"):
+            line = next(line for line in self.ui.splitlines() if f"-File $core {cmd}" in line)
+            self.assertIn("[Console]::OutputEncoding = [System.Text.Encoding]::UTF8", line)
 
     def test_skip_is_explicitly_accepted_by_both_uis(self):
         self.assertRegex(self.ui, r"'skip'\s*\{")
