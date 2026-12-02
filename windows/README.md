@@ -113,6 +113,22 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.claude-sw
 - **CN 拒绝**：出口国家为 `CN` 时 `set-region` 输出 `FAIL:出口国家为 CN,已中止`，不写入目标。
 - **不会每次检查自动跟随出口**：目标在安装或 `set-region` 时固定，避免节点切换时地区/时区来回变化；需要换区时显式运行 `set-region`。
 
+## 账号绑定出口 IP（出口IP 硬闸）
+
+「出口IP」默认只校验出口**国家**与 `$COUNTRY_TARGET` 一致。这会放过一种真实风控事故：出口从住宅 A 线换成同国家的 B 线（代理池、机房线、线路恢复切换），国家检查照样全绿，但账号侧看到的 IP 变了。`$BOUND_IP` 把这一项升级为**按账号绑定 IP 精确比对**的硬性检查：
+
+- **默认空（未绑定）**：保持按国家判定，老安装行为完全不变；该项仍是硬性检查，不可在检查设置里关闭。
+- **绑定后**：出口 IP 必须恒等于 `$BOUND_IP`，同国家的其他线路也判定 `出口IP=fail:...(账号绑定IP <x>,出口已漂移)`；`fix` 的出口复验同样按绑定值判定。
+- **设置 / 更改 / 清除**（用户可自助维护，写回脚本头部配置行，自升级随用户配置保留）：
+  ```powershell
+  claude-switch.ps1 set-bound-ip 203.0.113.10   # 显式绑定公网 IPv4
+  claude-switch.ps1 set-bound-ip auto           # 探测当前出口并绑定
+  claude-switch.ps1 set-bound-ip clear          # 清除绑定，退回按国家判定
+  claude-switch.ps1 get-bound-ip                # 只读查看当前绑定
+  ```
+  界面「工具 → 账号绑定出口 IP…」提供同一套操作。`auto` 在出口国家与 `$COUNTRY_TARGET` 不符、或代理路径失效（避免真实 IP 出网）时拒绝绑定；回环/内网/链路本地地址一律拒绝。写入失败自动回滚原文件。
+- **换线流程**：换到新的固定线路后先 `set-bound-ip auto`（或手动填新 IP），再跑 `checkdetail` 验证；绑定本身就是「出口恒定」这条不变量的机器可读声明。
+
 ## 检查设置、客户端日志与诊断导出
 
 主窗口右上角「设置」可分别关闭 `IP一致`、`DNS`、`WebRTC`、`客户端语言`、`ASN属性`、`生态可达性`、`IP纯净度`、`IP代理标记`、`IP机房属性`、`IP黑名单` 这 10 项非关键检查。关闭后对应探测不会执行，界面以灰色 `skip` 显示，**不表示检查通过**。也可选择「将上述非关键项的失败降为警告」，只影响这 10 项，不会放宽出口国家一致性、代理/TUN、Kill-Switch、保镖、账号归档安全或其他硬性安全项。
@@ -200,6 +216,7 @@ claude-switch.ps1 set-check-config '{"ipReputation":{"url":"https://your-provide
 - `cli-info`：只读检查 Claude Code CLI 路径、版本、安装方式、桌面版内置 CLI 和配置目录，不执行升级或卸载。
 - `open-safe <http(s)://链接>`：使用 Chrome / Chromium / Edge / Brave 的独立临时 profile，禁用扩展和非代理 UDP；窗口关闭后由独立清理进程删除 profile。代理/TUN 未就绪时拒绝打开。
 - `set-region`：换国家节点后重新适配出口地区，可能弹出一次 UAC。
+- `set-bound-ip`（「账号绑定出口 IP…」）：把「出口IP」升级为按绑定 IP 精确比对的硬闸；可探测绑定、手动绑定或清除。
 
 ## 加密快照导出与导入
 

@@ -20,10 +20,15 @@ try {
     )
     [IO.File]::WriteAllLines((Join-Path $baseDir 'last-check.txt'), $stale, (New-Object Text.UTF8Encoding($false)))
 
-    # 复制生产脚本并注入故障:检查过程一开始就崩(只改第一处)
+    # 复制生产脚本并注入故障:检查过程一开始就崩(只改第一处)。
+    # 锚点必须在 Invoke-CheckDetail 函数体内定位:核心里还有别处调用 Get-Egress
+    # (如 set-bound-ip auto 的出口探测),按全文第一处匹配会把注入点偏移到
+    # 别的函数里,checkdetail 反而跑不到故障。
     $text = [IO.File]::ReadAllText($core, [Text.Encoding]::UTF8)
+    $funcIdx = $text.IndexOf('function Invoke-CheckDetail')
+    if ($funcIdx -lt 0) { throw '找不到 Invoke-CheckDetail' }
     $anchor = '    $e = Get-Egress'
-    $idx = $text.IndexOf($anchor)
+    $idx = $text.IndexOf($anchor, $funcIdx)
     if ($idx -lt 0) { throw '找不到注入点' }
     $text = $text.Substring(0, $idx) + "    throw 'simulated check failure'`n" + $text.Substring($idx)
     $copy = Join-Path $testHome 'claude-switch.ps1'

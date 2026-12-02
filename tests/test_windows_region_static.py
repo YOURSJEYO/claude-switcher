@@ -57,16 +57,17 @@ class WindowsRegionStaticTests(unittest.TestCase):
             "@('clash-verge.yaml', 'config.yaml', 'verge.yaml')", body
         )
 
-    def test_update_now_preserves_five_configs(self):
+    def test_update_now_preserves_six_configs(self):
         text = read(CORE)
         body = between(text, "function Invoke-UpdateNow", "switch ($command)")
-        self.assertIn("5 项用户配置", body)
+        self.assertIn("6 项用户配置", body)
         for name in (
             "PROXY_MODE",
             "COUNTRY_TARGET",
             "TZ_TARGET",
             "LOCALE_TARGET",
             "PROXY_GROUP",
+            "BOUND_IP",
         ):
             with self.subTest(name=name):
                 self.assertIn(f"'{name}'", body)
@@ -75,7 +76,9 @@ class WindowsRegionStaticTests(unittest.TestCase):
         text = read(CORE)
         self.assertIn("function Invoke-SetRegion", text)
         self.assertIn("'set-region'   { Invoke-SetRegion }", text)
-        self.assertIn("set-region|check-update|update-now", text)
+        self.assertIn(
+            "set-region|set-bound-ip <IPv4|auto|clear>|check-update|update-now", text
+        )
 
         body = between(text, "function Invoke-SetRegion", "# STUN 探针")
         for needle in (

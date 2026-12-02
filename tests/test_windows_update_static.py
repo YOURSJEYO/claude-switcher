@@ -142,7 +142,10 @@ class WindowsUpdateStaticTests(unittest.TestCase):
 
         self.assertIn("'check-update'", text)
         self.assertIn("'update-now'", text)
-        self.assertIn("checkdetail|status|fix|switch A|B|set-region|check-update|update-now", text)
+        self.assertIn(
+            "checkdetail|status|fix|switch A|B|set-region|set-bound-ip <IPv4|auto|clear>|check-update|update-now",
+            text,
+        )
         # check-update 不得创建目录/写文件
         self.assertIn("$args[0] -ne 'check-update'", text)
 
@@ -183,13 +186,14 @@ class WindowsUpdateStaticTests(unittest.TestCase):
         self.assertIn("校验失败", body)
         self.assertIn("Expand-Archive", body)
         self.assertIn("Test-GitHubDownloadUrl", body)
-        # 5 项用户配置注入
+        # 6 项用户配置注入
         for key in (
             "PROXY_MODE",
             "COUNTRY_TARGET",
             "TZ_TARGET",
             "LOCALE_TARGET",
             "PROXY_GROUP",
+            "BOUND_IP",
         ):
             with self.subTest(key=key):
                 self.assertIn(key, body)
