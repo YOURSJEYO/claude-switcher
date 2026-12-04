@@ -661,7 +661,7 @@ function Complete-UiOperation([string]$Operation, $Result) {
         else { Set-Banner $(if ($text) { $text } else { '切换未返回成功结果，请重试' }) 'error' }
         Refresh-Checks; return
     }
-    if ($Operation -in @('set-client','set-region','set-flclash-controller')) {
+    if ($Operation -in @('set-client','set-region','set-flclash-controller','set-bound-ip')) {
         if ($exit -eq 0 -and $text -match '(?m)^OK:') { Set-Banner ($text -split "`r?`n" | Select-Object -Last 1) 'success' }
         else { Set-Banner $(if ($text) { $text } else { '操作失败，请重试' }) 'error' }
         Refresh-Checks; return
@@ -693,6 +693,7 @@ function Show-ToolsWindow {
             <Button x:Name="BtnFingerprint" Content="设备指纹体检" Margin="0,0,6,8" Padding="12,9"/><Button x:Name="BtnCliInfo" Content="Claude Code CLI 体检" Margin="6,0,0,8" Padding="12,9"/>
             <Button x:Name="BtnOpenSafe" Content="安全打开链接…" Margin="0,0,6,8" Padding="12,9"/><Button x:Name="BtnRegion" Content="重新适配出口地区" Margin="6,0,0,8" Padding="12,9"/>
             <Button x:Name="BtnSnapshotExport" Content="导出加密快照…" Margin="0,0,6,8" Padding="12,9"/><Button x:Name="BtnSnapshotImport" Content="导入加密快照…" Margin="6,0,0,8" Padding="12,9"/>
+<Button x:Name="BtnBoundIp" Content="账号绑定出口 IP…" Margin="0,0,6,8" Padding="12,9"/>
         </UniformGrid>
         <Border Grid.Row="2" CornerRadius="10" Background="#0DFFFFFF" BorderBrush="#1FFFFFFF" BorderThickness="1" Padding="10" Margin="0,8,0,0">
             <TextBox x:Name="ToolOutput" Text="选择上方工具；体检结果只显示在本机。" FontFamily="Consolas" FontSize="12" Foreground="#E6FFFFFF" Background="Transparent" BorderThickness="0" IsReadOnly="True" TextWrapping="Wrap" AcceptsReturn="True" VerticalScrollBarVisibility="Auto"/>
@@ -710,9 +711,51 @@ function Show-ToolsWindow {
     $toolWin.FindName('BtnRegion').Add_Click({ if (-not $script:isBusy) { $toolWin.Close(); Set-Banner '正在重新适配出口地区，可能需要管理员授权…' 'info'; Start-CommandOperation 'set-region' @('set-region') } })
     $toolWin.FindName('BtnSnapshotExport').Add_Click({ Show-SnapshotDialog 'export' $toolWin })
     $toolWin.FindName('BtnSnapshotImport').Add_Click({ Show-SnapshotDialog 'import' $toolWin })
+    $toolWin.FindName('BtnBoundIp').Add_Click({ Show-BoundIpDialog $toolWin })
     $toolWin.FindName('BtnCloseTools').Add_Click({ $toolWin.Close() })
     $toolWin.Add_Closed({ $script:activeToolOutput = $null })
     [void]$toolWin.ShowDialog()
+}
+function Show-BoundIpDialog($Owner) {
+    if ($script:isBusy) { return }
+    # 账号绑定出口 IP 硬闸的设置入口:读当前绑定值(只读命令,同步执行)。
+    $boundText = Invoke-Core @('get-bound-ip')
+    $boundNow = ''
+    if ($script:lastCoreExit -eq 0 -and $boundText -match '(?m)^bound=(\S*)$') { $boundNow = $Matches[1] }
+    $inputXaml = @"
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Title="账号绑定出口 IP" Width="560" Height="360" ResizeMode="NoResize" WindowStartupLocation="CenterOwner" Background="#FF12141D" Foreground="White">
+    <StackPanel Margin="22">
+        <TextBlock Text="账号绑定出口 IP" FontSize="18" FontWeight="Bold"/>
+        <TextBlock x:Name="BoundCurrent" FontSize="12" Foreground="#B3FFFFFF" Margin="0,6,0,2"/>
+        <TextBlock Text="绑定后「出口IP」检查按此 IP 精确比对:同国家的其他线路也算漂移,会被硬性拦截。留空(清除)则退回按国家判定。" FontSize="11" Foreground="#B3FFFFFF" TextWrapping="Wrap" Margin="0,4,0,12"/>
+        <TextBlock Text="手动绑定 IP(公网 IPv4,留空用下方按钮)" FontSize="11"/>
+        <TextBox x:Name="BoundIpInput" MinHeight="34" Margin="0,6,0,0" ToolTip="例如 203.0.113.10;内网/回环地址会被拒绝"/>
+        <TextBlock x:Name="BoundError" Foreground="#FFF87171" FontSize="11" TextWrapping="Wrap" Margin="0,8,0,0"/>
+        <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,16,0,0">
+            <Button x:Name="BtnBoundClear" Content="清除绑定" Padding="14,7" Margin="0,0,8,0"/>
+            <Button x:Name="BtnBoundAuto" Content="探测并绑定当前出口" Padding="14,7" Margin="0,0,8,0"/>
+            <Button x:Name="BtnBoundSave" Content="保存绑定" Padding="14,7" Background="#FF6366F1"/>
+        </StackPanel>
+    </StackPanel>
+</Window>
+"@
+    $inputReader = New-Object System.Xml.XmlNodeReader ([xml]$inputXaml); $inputWin = [Windows.Markup.XamlReader]::Load($inputReader); $inputWin.Owner = $Owner
+    $inputWin.FindName('BoundCurrent').Text = if ($boundNow) { "当前绑定:$boundNow(出口必须恒等于此 IP)" } else { '当前绑定:未绑定(按国家判定)' }
+    if ($boundNow) { $inputWin.FindName('BoundIpInput').Text = $boundNow }
+    $startSet = {
+        param([string]$value)
+        $inputWin.Close()
+        Set-Banner $(if ($value -eq 'auto') { '正在探测当前出口并绑定…' } elseif ($value) { "正在绑定出口 IP $value…" } else { '正在清除出口 IP 绑定…' }) 'info'
+        Start-CommandOperation 'set-bound-ip' @('set-bound-ip', $value)
+    }
+    $inputWin.FindName('BtnBoundSave').Add_Click({
+        $ip = $inputWin.FindName('BoundIpInput').Text.Trim()
+        if ($ip -and $ip -notmatch '^(\d{1,3}\.){3}\d{1,3}$') { $inputWin.FindName('BoundError').Text = '请输入合法 IPv4 或留空'; return }
+        & $startSet $ip
+    })
+    $inputWin.FindName('BtnBoundAuto').Add_Click({ & $startSet 'auto' })
+    $inputWin.FindName('BtnBoundClear').Add_Click({ & $startSet '' })
+    [void]$inputWin.ShowDialog()
 }
 function Show-OpenSafeDialog($Owner) {
     if ($script:isBusy) { return }
