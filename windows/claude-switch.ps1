@@ -467,20 +467,28 @@ function Get-BoundIp {
 
 function Test-BoundIpCandidate([string]$v) {
     if ($v -notmatch '^(\d{1,3}\.){3}\d{1,3}$') { return $false }
-    foreach ($part in ($v -split '\.')) {
+    $parts = @($v -split '\.')
+    foreach ($part in $parts) {
+        if ($part.Length -gt 1 -and $part.StartsWith('0')) { return $false }
         if ([int]$part -gt 255) { return $false }
     }
-    # 出口 IP 只可能是公网地址;回环/内网/链路本地一定是配置错误,当场拒绝。
-    if ($v -match '^(127\.|10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.)') { return $false }
+    if ([int]$parts[0] -eq 0 -or [int]$parts[0] -ge 224) { return $false }
+    # 出口 IP 只可能是公网单播地址;回环/内网/链路本地/CGNAT/198.18 Fake-IP 段一律当场拒绝。
+    if ($v -match '^(127\.|10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.|198\.1[89]\.)') { return $false }
     return $true
 }
 
 function Set-BoundIp([string]$Value) {
     # 用法: set-bound-ip <IPv4|auto|clear>
-    #   IPv4   显式绑定(必须是公网地址)
+    #   IPv4   显式绑定(必须是公网单播地址,且检查时仍须同时满足 COUNTRY_TARGET)
     #   auto   探测当前出口并绑定(出口国家与目标不符时拒绝,避免把错误出口固化)
     #   clear  清除绑定,退回按国家判定
     $v = ([string]$Value).Trim()
+    if (-not $v) {
+        $script:exitCode = 1
+        'FAIL:用法: claude-switch.ps1 set-bound-ip <公网IPv4|auto|clear>'
+        return
+    }
     if ($v -eq 'auto') {
         $e = Get-Egress
         if ($e.skipped) {
@@ -498,10 +506,15 @@ function Set-BoundIp([string]$Value) {
             "FAIL:当前出口国家 $($e.loc) 与目标 $COUNTRY_TARGET 不符,拒绝自动绑定;请先切换到目标国家的线路"
             return
         }
+        if (-not (Test-BoundIpCandidate $e.ip)) {
+            $script:exitCode = 1
+            "FAIL:探测到的出口地址 $($e.ip) 不是有效公网单播 IPv4,未绑定"
+            return
+        }
         $v = $e.ip
     } elseif ($v -eq 'clear') {
         $v = ''
-    } elseif ($v -and -not (Test-BoundIpCandidate $v)) {
+    } elseif (-not (Test-BoundIpCandidate $v)) {
         $script:exitCode = 1
         'FAIL:用法: claude-switch.ps1 set-bound-ip <公网IPv4|auto|clear>'
         return
@@ -520,8 +533,8 @@ function Set-BoundIp([string]$Value) {
         [System.IO.File]::WriteAllText($selfPath, $newText, (New-Object System.Text.UTF8Encoding($true)))
         $script:BOUND_IP = $v
         if ($v) {
+            'INFO:出口 IP 检查将同时校验目标国家并按绑定值精确比对;出口漂移会被硬性拦截'
             "OK:账号绑定出口 IP 已设为 $v"
-            'INFO:出口 IP 检查将按绑定值精确比对,不再只按国家判定;出口漂移会被硬性拦截'
         } else {
             'OK:账号绑定出口 IP 已清除,退回按国家判定'
         }
@@ -867,6 +880,9 @@ function Invoke-SetRegion {
         "WARN:地区格式未修改,请手动在「区域格式」中修改"
     }
 
+    if ($BOUND_IP -and $geo.Ip -and $geo.Ip -ne $BOUND_IP) {
+        "WARN:当前已设置绑定出口 IP($BOUND_IP),换区或换节点后请运行 set-bound-ip auto 或 clear 同步更新"
+    }
     "OK:region=$country tz=$ianaTz locale=$locale source=$($geo.Source)"
     if ($tzFromDefault) { "INFO:时区使用国家默认(可手动改)" }
 }
@@ -1708,9 +1724,10 @@ function Invoke-CheckDetail {
     $e = Get-Egress
     if ($e.skipped) { "出口IP=fail:代理路径失效,已跳过探测(避免真实 IP 出网)" }
     elseif ($BOUND_IP) {
-        # 账号绑定 IP 硬闸:只按国家判会放过「同国家的另一条线」,账号风控看到
-        # 的 IP 就变了。绑定值非空时必须精确相等,漂移即 fail(Kill-Switch 随之生效)。
-        if ($e.ip -eq $BOUND_IP) { "出口IP=ok:$($e.ip)(绑定)" }
+        # 账号绑定 IP 硬闸:必须同时满足目标国家一致性与绑定 IP 精确相等,
+        # 防止手动绑定错误地区 IP 或换区未更新绑定时绕过国家红线,也拦截同国家换线漂移。
+        if ($e.loc -ne $COUNTRY_TARGET) { "出口IP=fail:$($e.ip)/$($e.loc)(期望$COUNTRY_TARGET;账号绑定IP $BOUND_IP)" }
+        elseif ($e.ip -eq $BOUND_IP) { "出口IP=ok:$($e.ip)(绑定)" }
         else { "出口IP=fail:$($e.ip)(账号绑定IP $BOUND_IP,出口已漂移)" }
     }
     elseif ($e.loc -eq $COUNTRY_TARGET) { "出口IP=ok:$($e.ip)" }
@@ -2068,7 +2085,8 @@ function Invoke-Fix {
     $e = Get-Egress
     if ($e.skipped) { "FIX:出口IP ✗ 代理路径失效,已跳过探测 — 请先恢复代理/TUN 再复验" }
     elseif ($BOUND_IP) {
-        if ($e.ip -eq $BOUND_IP) { "FIX:出口IP ✓ ($($e.ip) 与账号绑定一致)" }
+        if ($e.loc -ne $COUNTRY_TARGET) { "FIX:出口IP ✗ ($($e.ip)/$($e.loc),期望$COUNTRY_TARGET;绑定 $BOUND_IP) — 出口国家与目标不符" }
+        elseif ($e.ip -eq $BOUND_IP) { "FIX:出口IP ✓ ($($e.ip) 与账号绑定一致)" }
         else { "FIX:出口IP ✗ ($($e.ip) ≠ 绑定 $BOUND_IP) — 请切回账号绑定的出口线路,或运行 set-bound-ip 重新绑定" }
     }
     elseif ($e.loc -eq $COUNTRY_TARGET) { "FIX:出口IP ✓ ($($e.ip))" }

@@ -106,7 +106,7 @@ Windows 用户请使用 `windows/` 下的 PowerShell 版本。关键差异与注
 - **文件编码**：所有 `.ps1` 文件必须保持 **UTF-8 with BOM**（Windows PowerShell 5.1 无 BOM 会把中文读成乱码）。编辑后若中文变乱码，重新加 BOM。
 - **时区 ID 体系不同**：Windows 用 `Eastern Standard Time` 这类 ID，核心脚本的 `ConvertTo-WindowsTimeZone` 负责把 IANA 时区（America/New_York）映射过去，`install.ps1` 保留同映射的副本。
 - **地区自适应**：安装器按国家写入 `$COUNTRY_TARGET` / `$TZ_TARGET` / `$LOCALE_TARGET`；换节点后运行 `set-region` 重新探测出口（ipinfo → ipapi → ifconfig → Cloudflare trace），更新三个目标、通过一次 UAC 设置时区、用用户级 `Set-Culture` 设置地区格式；出口 CN 拒绝。`地区` 检查比较 `CurrentCulture.Name` 与 `$LOCALE_TARGET`，不再写死 `en-US`。
-- **账号绑定出口 IP（出口IP 硬闸）**：`$BOUND_IP` 为空时「出口IP」按国家判定（默认，向后兼容）；非空时按绑定 IP **精确比对**，同国家的另一条线也算出口漂移并 fail——账号风控看到的 IP 必须恒定。用户经 `set-bound-ip <公网IPv4|auto|clear>`（或界面「工具 → 账号绑定出口 IP…」）维护，写回脚本头部配置行、自升级随用户配置保留；`auto` 在出口国家与目标不符或代理路径失效时拒绝绑定，回环/内网/链路本地地址拒绝，写入失败自动回滚。该项为硬性检查，不可在检查设置里关闭。
+- **账号绑定出口 IP（出口IP 硬闸）**：`$BOUND_IP`（当前为安装级全局配置）为空时「出口IP」按国家判定（默认，向后兼容）；非空时要求同时匹配 `$COUNTRY_TARGET` 且按绑定 IP **精确比对**，同国家的另一条线或国家不符均判 fail。用户经 `set-bound-ip <公网IPv4|auto|clear>`（或界面「工具 → 账号绑定出口 IP…」）维护，写回脚本头部配置行、自升级随用户配置保留；`auto` 在出口国家与目标不符或代理路径失效时拒绝绑定，回环/内网/链路本地/CGNAT/`198.18.*` Fake-IP/组播及空参调用拒绝，写入失败自动回滚。该项为硬性检查，不可在检查设置里关闭。
 - **权限模型**：`install.ps1` 需要管理员运行（注册计划任务/锁时区/关 IPv6）；日常使用中「一键修复」通过 `Start-Process -Verb RunAs` 触发 UAC 弹窗。
 - **保镖实现**：用计划任务（AtLogOn 触发，显式 `New-ScheduledTaskSettingsSet` 解除默认 72 小时超时与电池停机限制，开启异常重启）启动隐藏 PowerShell 常驻进程，3 秒巡检；`checkdetail`/`check` 会校验保镖实际运行状态及计划任务设置，未运行判 `fail`、旧版未加固任务判 `warn`，`fix` 可一键重注册加固并拉起。
 - **robocopy 退出码**：0-7 都是成功，8+ 才是失败——判断切换成败时不要按常规退出码判断。

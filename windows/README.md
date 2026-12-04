@@ -118,15 +118,16 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.claude-sw
 「出口IP」默认只校验出口**国家**与 `$COUNTRY_TARGET` 一致。这会放过一种真实风控事故：出口从住宅 A 线换成同国家的 B 线（代理池、机房线、线路恢复切换），国家检查照样全绿，但账号侧看到的 IP 变了。`$BOUND_IP` 把这一项升级为**按账号绑定 IP 精确比对**的硬性检查：
 
 - **默认空（未绑定）**：保持按国家判定，老安装行为完全不变；该项仍是硬性检查，不可在检查设置里关闭。
-- **绑定后**：出口 IP 必须恒等于 `$BOUND_IP`，同国家的其他线路也判定 `出口IP=fail:...(账号绑定IP <x>,出口已漂移)`；`fix` 的出口复验同样按绑定值判定。
+- **绑定后**：出口必须同时满足目标国家（`$COUNTRY_TARGET`）且 IP 恒等于 `$BOUND_IP`，同国家的其他线路也判定 `出口IP=fail:...(账号绑定IP <x>,出口已漂移)`，国家不符同样直接拦截；`fix` 的出口复验同样按双重条件判定。
+- **作用范围**：当前 `$BOUND_IP` 为本机安装级全局配置（A–D 共用同一绑定值；若不同槽位使用不同固定专线，切换专线后请同步运行 `set-bound-ip` 更新）。
 - **设置 / 更改 / 清除**（用户可自助维护，写回脚本头部配置行，自升级随用户配置保留）：
   ```powershell
-  claude-switch.ps1 set-bound-ip 203.0.113.10   # 显式绑定公网 IPv4
+  claude-switch.ps1 set-bound-ip 203.0.113.10   # 显式绑定公网单播 IPv4（不含前导零）
   claude-switch.ps1 set-bound-ip auto           # 探测当前出口并绑定
   claude-switch.ps1 set-bound-ip clear          # 清除绑定，退回按国家判定
   claude-switch.ps1 get-bound-ip                # 只读查看当前绑定
   ```
-  界面「工具 → 账号绑定出口 IP…」提供同一套操作。`auto` 在出口国家与 `$COUNTRY_TARGET` 不符、或代理路径失效（避免真实 IP 出网）时拒绝绑定；回环/内网/链路本地地址一律拒绝。写入失败自动回滚原文件。
+  界面「工具 → 账号绑定出口 IP…」提供同一套操作。`auto` 在出口国家与 `$COUNTRY_TARGET` 不符、或代理路径失效（避免真实 IP 出网）时拒绝绑定；回环/内网/链路本地/CGNAT/`198.18.0.0/15` Fake-IP/组播及无参调用一律拒绝。写入失败自动回滚原文件。
 - **换线流程**：换到新的固定线路后先 `set-bound-ip auto`（或手动填新 IP），再跑 `checkdetail` 验证；绑定本身就是「出口恒定」这条不变量的机器可读声明。
 
 ## 检查设置、客户端日志与诊断导出

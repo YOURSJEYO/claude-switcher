@@ -490,7 +490,7 @@ function Start-CommandOperation([string]$Operation, [string[]]$CoreArgs, [string
             $allArgs = @('-NoProfile','-ExecutionPolicy','Bypass','-File',$core) + $commandArgs
             $quoted = @($allArgs | ForEach-Object {
                 $arg = [string]$_
-                if ($arg -notmatch '[\s"]') { $arg } else {
+                if ($arg.Length -eq 0) { '""' } elseif ($arg -notmatch '[\s"]') { $arg } else {
                     $sb = New-Object System.Text.StringBuilder; [void]$sb.Append('"'); $slashes = 0
                     foreach ($char in $arg.ToCharArray()) {
                         if ($char -eq [char]92) { $slashes++; continue }
@@ -727,9 +727,9 @@ function Show-BoundIpDialog($Owner) {
     <StackPanel Margin="22">
         <TextBlock Text="账号绑定出口 IP" FontSize="18" FontWeight="Bold"/>
         <TextBlock x:Name="BoundCurrent" FontSize="12" Foreground="#B3FFFFFF" Margin="0,6,0,2"/>
-        <TextBlock Text="绑定后「出口IP」检查按此 IP 精确比对:同国家的其他线路也算漂移,会被硬性拦截。留空(清除)则退回按国家判定。" FontSize="11" Foreground="#B3FFFFFF" TextWrapping="Wrap" Margin="0,4,0,12"/>
-        <TextBlock Text="手动绑定 IP(公网 IPv4,留空用下方按钮)" FontSize="11"/>
-        <TextBox x:Name="BoundIpInput" MinHeight="34" Margin="0,6,0,0" ToolTip="例如 203.0.113.10;内网/回环地址会被拒绝"/>
+        <TextBlock Text="绑定后当前安装的「出口IP」硬性检查将同时要求匹配目标国家且精确等于此 IP(同国家换线漂移也会拦截;A–D 共用此全局绑定,换专线时请同步更新)。点「清除绑定」可退回仅按国家判定。" FontSize="11" Foreground="#B3FFFFFF" TextWrapping="Wrap" Margin="0,4,0,12"/>
+        <TextBlock Text="手动绑定 IP(公网单播 IPv4,不含前导零)" FontSize="11"/>
+        <TextBox x:Name="BoundIpInput" MinHeight="34" Margin="0,6,0,0" ToolTip="例如 203.0.113.10;内网/回环/198.18 Fake-IP 地址会被拒绝"/>
         <TextBlock x:Name="BoundError" Foreground="#FFF87171" FontSize="11" TextWrapping="Wrap" Margin="0,8,0,0"/>
         <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,16,0,0">
             <Button x:Name="BtnBoundClear" Content="清除绑定" Padding="14,7" Margin="0,0,8,0"/>
@@ -745,16 +745,17 @@ function Show-BoundIpDialog($Owner) {
     $startSet = {
         param([string]$value)
         $inputWin.Close()
-        Set-Banner $(if ($value -eq 'auto') { '正在探测当前出口并绑定…' } elseif ($value) { "正在绑定出口 IP $value…" } else { '正在清除出口 IP 绑定…' }) 'info'
+        Set-Banner $(if ($value -eq 'auto') { '正在探测当前出口并绑定…' } elseif ($value -eq 'clear') { '正在清除出口 IP 绑定…' } else { "正在绑定出口 IP $value…" }) 'info'
         Start-CommandOperation 'set-bound-ip' @('set-bound-ip', $value)
     }
     $inputWin.FindName('BtnBoundSave').Add_Click({
         $ip = $inputWin.FindName('BoundIpInput').Text.Trim()
-        if ($ip -and $ip -notmatch '^(\d{1,3}\.){3}\d{1,3}$') { $inputWin.FindName('BoundError').Text = '请输入合法 IPv4 或留空'; return }
+        if (-not $ip) { $inputWin.FindName('BoundError').Text = '请输入要绑定的公网 IPv4，或点「清除绑定」'; return }
+        if ($ip -notmatch '^(\d{1,3}\.){3}\d{1,3}$') { $inputWin.FindName('BoundError').Text = '请输入合法公网 IPv4(不含前导零)'; return }
         & $startSet $ip
     })
     $inputWin.FindName('BtnBoundAuto').Add_Click({ & $startSet 'auto' })
-    $inputWin.FindName('BtnBoundClear').Add_Click({ & $startSet '' })
+    $inputWin.FindName('BtnBoundClear').Add_Click({ & $startSet 'clear' })
     [void]$inputWin.ShowDialog()
 }
 function Show-OpenSafeDialog($Owner) {

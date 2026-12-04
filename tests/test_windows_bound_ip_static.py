@@ -51,10 +51,11 @@ class WindowsBoundIpStaticTests(unittest.TestCase):
         self.assertIn('$BOUND_IP = ""', self.core)
 
     def test_egress_check_hard_gate_when_pinned(self):
-        # 「出口IP」是硬性检查:绑定值非空时必须精确比对,同国家漂移也算 fail。
+        # 「出口IP」是硬性检查:绑定值非空时必须同时满足目标国家且精确比对,同国家漂移与国家不符都算 fail。
         body = between(self.core, "$e = Get-Egress", "if (Test-CheckDisabled 'IP一致')")
         self.assertIn("elseif ($BOUND_IP) {", body)
-        self.assertIn('if ($e.ip -eq $BOUND_IP) { "出口IP=ok:$($e.ip)(绑定)" }', body)
+        self.assertIn("if ($e.loc -ne $COUNTRY_TARGET)", body)
+        self.assertIn('elseif ($e.ip -eq $BOUND_IP) { "出口IP=ok:$($e.ip)(绑定)" }', body)
         self.assertIn(
             '"出口IP=fail:$($e.ip)(账号绑定IP $BOUND_IP,出口已漂移)"', body
         )
@@ -97,8 +98,8 @@ class WindowsBoundIpStaticTests(unittest.TestCase):
             self.core, "function Test-BoundIpCandidate", "function Set-BoundIp"
         )
         self.assertIn("-notmatch '^(", body)
-        # 回环/内网/链路本地段在写入前被拒绝
-        for needle in ("127\\.", "10\\.", "192\\.168\\.", "169\\.254\\.", "172\\."):
+        # 回环/内网/链路本地/CGNAT/198.18 Fake-IP 段在写入前被拒绝
+        for needle in ("127\\.", "10\\.", "192\\.168\\.", "169\\.254\\.", "172\\.", "100\\.", "198\\.1[89]\\."):
             with self.subTest(needle=needle):
                 self.assertIn(needle, body)
 
