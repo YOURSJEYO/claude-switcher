@@ -57,10 +57,10 @@ AI 服务平台的风控已经从"看 IP"进化到**全维度环境画像**：�
 | 05 | 时区 | 系统时区与 IP Geo-location 冲突 |
 | 06 | 地区 Locale | 系统区域设置不符 |
 | 07 | IPv6 | 双栈旁路直连（最隐蔽的泄漏通道之一） |
-| 08 | DNS 隧道 | Fake-IP 校验，杜绝明文 DNS 泄漏 |
+| 08 | DNS 隧道 | 检查 Fake-IP 或 sing-box 的系统解析器路由及 DNS 应答 |
 | 09 | WebRTC | 多节点 STUN 交叉探测（详见第 2 节） |
 | 10 | 保镖守护进程 | Kill-Switch 是否在线（详见第 3 节） |
-| 11 | 置顶路由规则 | 生态域名是否被强制走代理（详见第 6 节） |
+| 11 | 置顶路由规则 | 检查客户端规则或目标域名的路由行为（详见第 6 节） |
 | 12 | 客户端语言 | 核对语言与目标地区；Windows 读取 Claude 配置，不代表已验证运行中的 JS 语言值 |
 | 13 | ASN 属性 | 核对网络类型；ISP 分类不等同于具体 IP 的住宅认证，Windows 检测边界见 [说明](windows/README.md#客户端语言与-asn-检查) |
 | 14 | 生态可达性 | claude.ai / api.anthropic.com 连通性验证 |
@@ -347,9 +347,20 @@ Windows 加密快照使用 `.csnap`（PBKDF2-HMAC-SHA256 + AES-256-CBC + HMAC-SH
 - 换成 FlClash 后，「代理内核」与保镖识别 `FlClashCore`/`FlClash` 进程；WebRTC 与其他非 Clash Verge 客户端一致，STUN 无响应显示「未确认」，不会把未验证当作已安全拒绝
 - 换成 Bettbox 后，「代理内核」与保镖识别 `BettboxCore`/`Bettbox` 进程；其规则写入尚未自动化，仍需在客户端内自行添加 Claude 域名与 STUN 端口置顶规则
 - 换成 Shadowrocket 后，「代理内核」检查 `scutil --nc` 的连接状态，不再去找 Clash Verge
-- FlClash 可通过「一键修复」自动补齐当前 Profile 的 Claude 生态域名与 STUN UDP 端口规则；其他非 Clash Verge 客户端仍需自行配置，「规则置顶」使用内核审查或 fake-ip 行为检测
+- FlClash 可通过「一键修复」自动补齐当前 Profile 的 Claude 生态域名与 STUN UDP 端口规则；其他非 Clash Verge 客户端仍需自行配置，「规则置顶」使用内核审查或路由行为检测
 - macOS 的「IPv6」检查、安装器与「一键修复」会自动扫描当前活跃网络服务（兼容仅以太网连接的 Mac mini / Studio / 扩展坞场景及 Wi-Fi，自动排除未插线的 Thunderbolt Bridge / 蓝牙等默认伪服务），不再写死 `Wi-Fi`
 - 「保镖」现在会核对运行中 LaunchDaemon 与 root 所有的保镖脚本内 `MODE`，不再只看进程是否存在；客户端模式不一致时显示 `fail:客户端不一致`，此时需手动重跑 `installer/安装.command` 同步保镖（需要管理员权限）。`fix` 只能启动缺失的 LaunchDaemon，**不会更新已有 root 脚本内的旧模式**；在重新检查通过前不要启动 Claude。
+
+### macOS 上的 sing-box 与 v2rayN
+
+在切换器中明确选择 `sing-box`。如果没有检测到传统的 `198.18.*` 地址，切换器和保镖会核对 sing-box 进程、它持有的活动 `utun` 接口和两个 IPv4 半区的路由样本。单独发现进程或其他 VPN 网卡不会通过。此路径仅适用于可确认归属的单个 IPv4 TUN，`auto` 模式保留原有判据。
+
+- **DNS** 会核对默认及相关域名专用的系统解析器，确认其 IPv4 路由经同一 TUN，再向已核验的解析器查询有效 A 记录。本地转发、接口归属不明或路由不一致时无法确认，默认失败。
+- **规则置顶** 会检查 `claude.ai`、`api.anthropic.com`、`claudeusercontent.com` 的所有已解析 IPv4 地址是否都经该 TUN。任一域名无结果或出现其他出口时阻止启动。关闭可选的 DNS 探测仍会保留这项独立检查。
+
+以上行为检测只确认系统到 TUN 的路径。代理内部的规则顺序、实际出站和上游 DoH 加密仍须在客户端确认。切换器不读取或改写 v2rayN 配置。旧版保镖无法保护这条新路径时，安检会提示用同版本安装器同步保镖。只更新用户态脚本无法更新系统服务。
+
+目前已做隔离回归，尚未完成 macOS 与 v2rayN 真机联调。
 
 ### FlClash 一键修复
 

@@ -31,6 +31,7 @@ closing the window in which traffic could leave outside the proxy.
 - **Fail-closed bodyguard** — checks the proxy kernel and virtual interface every ten seconds and terminates protected processes when the tunnel is lost.
 - **Drift watchdog** — records a baseline for time zone and proxy settings and rolls back silent changes made by other software.
 - **Multiple proxy clients** — detects Clash Verge, FlClash, Shadowrocket, sing-box, ClashX, and Surge, with an automatic mode. Clash Verge and FlClash repairs install and verify routing rules with rollback; other non-Clash clients keep their own configuration.
+- **macOS sing-box without Fake-IP** — select `sing-box` explicitly. When the legacy address range is absent, the audit and bodyguard check the owning process, active tunnel and IPv4 routes. DNS checks the system resolvers and their replies. The mandatory routing check verifies all resolved IPv4 addresses for three service domains. This confirms the OS path to the tunnel only. Verify the outbound policy and upstream DNS transport in your client. If prompted, use the matching installer to refresh the old bodyguard. Tested with isolated fixtures only.
 - **Region adaptation** — captures the exit country, time zone, and locale at install time and re-locks all three after moving to a different node.
 - **Pinned routing** — places Claude domains and supporting services above third-party rule sets.
 - **WebRTC leak probe** — a standard-library STUN client that compares global and local vantage points to distinguish a proxied path from a direct one.

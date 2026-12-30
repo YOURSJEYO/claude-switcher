@@ -31,8 +31,49 @@ clash_party_alive() {
         || pgrep -f '/Application Support/mihomo-party/work' >/dev/null 2>&1
 }
 
-# TUN 在线判定:存在 fake-ip 网段地址即视为 TUN 已接管
-ifconfig 2>/dev/null | grep -q 'inet 198\.18\.' || ok=0
+# sing-box 的 TUN 地址与 DNS Fake-IP 池相互独立。仅查询系统状态，不发探测包。
+# 与另一份同名函数保持一致，root 保镖不能 source 用户可写的核心脚本。
+sing_box_tun() {
+    local interfaces="$1" pids sockets dev dst route_info
+    [[ "$interfaces" == *utun* ]] || return 1
+    pids=$(pgrep -x sing-box 2>/dev/null) || return 1
+    [ -n "$pids" ] || return 1
+    # Darwin 的 utunN 对应内核控制套接字 unit N+1。兼容 pid 和 process:pid 两种列名。
+    sockets=$(netstat -anv -f systm 2>/dev/null) || return 1
+    dev=$(awk -v pids="$pids" '
+        BEGIN { n=split(pids, ids, "\n"); for (i=1; i<=n; i++) owner[ids[i]]=1 }
+        $1=="Proto" {
+            pid=0
+            for (i=1; i<=NF; i++) if ($i=="pid" || $i=="process:pid") pid=i
+        }
+        $1=="kctl" && pid && $NF=="com.apple.net.utun_control" {
+            id=$pid; sub(/^.*:/, "", id)
+            unit=$(NF-2)
+            if (id ~ /^[1-9][0-9]*$/ && (id in owner) && unit ~ /^[1-9][0-9]*$/)
+                print "utun" (unit-1)
+        }' <<< "$sockets")
+    [[ "$dev" =~ ^utun[0-9]+$ ]] || return 1
+    awk -v dev="$dev:" '
+        /^[^[:space:]]/ {
+            up=($1==dev && /[<,]UP[,>]/ && /[<,]POINTOPOINT[,>]/ && /[<,]RUNNING[,>]/)
+        }
+        up && $1=="inet" && $2!="0.0.0.0" { found=1 }
+        END { exit !found }' <<< "$interfaces" || return 1
+    # 两个 IPv4 半区都要走同一接口，避免把空闲的 utun 当成接管默认路由。
+    for dst in 9.9.9.9 149.112.112.112; do
+        route_info=$(route -n get -inet "$dst" 2>/dev/null) || return 1
+        awk -v dev="$dev" '
+            $1=="interface:" { iface=$2 }
+            $1=="flags:" { up=($0 ~ /[<,]UP[,>]/ && $0 !~ /REJECT|BLACKHOLE/) }
+            END { exit !(iface==dev && up) }' <<< "$route_info" || return 1
+    done
+    printf '%s\n' "$dev"
+}
+
+interfaces=$(ifconfig 2>/dev/null) || ok=0
+if ! grep -q 'inet 198\.18\.' <<< "$interfaces"; then
+    [ "$MODE" = "sing-box" ] && sing_box_tun "$interfaces" >/dev/null || ok=0
+fi
 
 # 内核在线判定:按安装时识别的客户端分派
 case "$MODE" in

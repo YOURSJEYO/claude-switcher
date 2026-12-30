@@ -1314,8 +1314,145 @@ log_result() {
     "$0" _support log "$command" "$rc" "$(( ($(date +%s) - started) * 1000 ))" "$summary" >/dev/null 2>&1 || true
 }
 
-# TUN 在线判定:存在 fake-ip 网段地址即视为 TUN 已接管(兼容各种 TUN 设备名)
-tun_up() { ifconfig 2>/dev/null | grep -q 'inet 198\.18\.'; }
+# sing-box 的 TUN 地址与 DNS Fake-IP 池相互独立。仅查询系统状态，不发探测包。
+# 与另一份同名函数保持一致，root 保镖不能 source 用户可写的核心脚本。
+sing_box_tun() {
+    local interfaces="$1" pids sockets dev dst route_info
+    [[ "$interfaces" == *utun* ]] || return 1
+    pids=$(pgrep -x sing-box 2>/dev/null) || return 1
+    [ -n "$pids" ] || return 1
+    # Darwin 的 utunN 对应内核控制套接字 unit N+1。兼容 pid 和 process:pid 两种列名。
+    sockets=$(netstat -anv -f systm 2>/dev/null) || return 1
+    dev=$(awk -v pids="$pids" '
+        BEGIN { n=split(pids, ids, "\n"); for (i=1; i<=n; i++) owner[ids[i]]=1 }
+        $1=="Proto" {
+            pid=0
+            for (i=1; i<=NF; i++) if ($i=="pid" || $i=="process:pid") pid=i
+        }
+        $1=="kctl" && pid && $NF=="com.apple.net.utun_control" {
+            id=$pid; sub(/^.*:/, "", id)
+            unit=$(NF-2)
+            if (id ~ /^[1-9][0-9]*$/ && (id in owner) && unit ~ /^[1-9][0-9]*$/)
+                print "utun" (unit-1)
+        }' <<< "$sockets")
+    [[ "$dev" =~ ^utun[0-9]+$ ]] || return 1
+    awk -v dev="$dev:" '
+        /^[^[:space:]]/ {
+            up=($1==dev && /[<,]UP[,>]/ && /[<,]POINTOPOINT[,>]/ && /[<,]RUNNING[,>]/)
+        }
+        up && $1=="inet" && $2!="0.0.0.0" { found=1 }
+        END { exit !found }' <<< "$interfaces" || return 1
+    # 两个 IPv4 半区都要走同一接口，避免把空闲的 utun 当成接管默认路由。
+    for dst in 9.9.9.9 149.112.112.112; do
+        route_info=$(route -n get -inet "$dst" 2>/dev/null) || return 1
+        awk -v dev="$dev" '
+            $1=="interface:" { iface=$2 }
+            $1=="flags:" { up=($0 ~ /[<,]UP[,>]/ && $0 !~ /REJECT|BLACKHOLE/) }
+            END { exit !(iface==dev && up) }' <<< "$route_info" || return 1
+    done
+    printf '%s\n' "$dev"
+}
+
+SING_BOX_TUN=""
+tun_up() {
+    local interfaces
+    SING_BOX_TUN=""
+    interfaces=$(ifconfig 2>/dev/null) || return 1
+    if grep -q 'inet 198\.18\.' <<< "$interfaces"; then return 0; fi
+    [ "$PROXY_MODE" = "sing-box" ] || return 1
+    SING_BOX_TUN=$(sing_box_tun "$interfaces") || return 1
+    [ -n "$SING_BOX_TUN" ]
+}
+
+# 对非 Fake-IP TUN 分别核验系统 DNS 和业务域名的实际 IPv4 路由。
+# 不读取代理配置、不打印地址；规则检查独立于可选的 DNS 探测。
+sing_box_path() {
+    python3 - "$SING_BOX_TUN" "$1" 2>/dev/null <<'PY_SING_BOX_PATH'
+import ipaddress
+import re
+import subprocess
+import sys
+import time
+
+device, check = sys.argv[1:]
+deadline = time.monotonic() + 10
+domains = ("claude.ai", "api.anthropic.com", "claudeusercontent.com")
+fake = ipaddress.IPv4Network("198.18.0.0/15")
+
+
+def run(*args):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError
+    return subprocess.run(args, check=True, capture_output=True, text=True,
+                          timeout=min(4, remaining)).stdout
+
+
+def service_address(address):
+    ip = ipaddress.IPv4Address(address)
+    return ip in fake or (ip.is_global and not ip.is_multicast and not ip.is_reserved)
+
+
+def via_tun(address, resolver=False):
+    ip = ipaddress.IPv4Address(address)
+    if ip.is_multicast or ip.is_unspecified or ip.is_loopback or ip.is_link_local or ip.is_reserved:
+        return False
+    if not resolver and not service_address(ip):
+        return False
+    info = run("route", "-n", "get", "-inet", str(ip))
+    flags = re.search(r"flags:\s*<([^>]+)>", info)
+    if not flags or re.findall(r"interface:\s*(\S+)", info) != [device]:
+        return False
+    flags = set(flags[1].split(","))
+    return "UP" in flags and not flags.intersection({"REJECT", "BLACKHOLE"})
+
+
+def verify_dns():
+    # 只取普通查询使用的默认解析器和匹配三个服务域名的补充解析器。
+    config = run("scutil", "--dns").split("DNS configuration (", 1)[0]
+    resolvers = set()
+    has_default = False
+    for block in re.split(r"(?m)^resolver #\d+\s*$", config)[1:]:
+        domain = re.search(r"(?m)^\s*domain\s*:\s*(\S+)", block)
+        suffix = domain[1].lower().rstrip(".") if domain else ""
+        if not suffix:
+            has_default = True
+        targets = [d for d in domains if not suffix or d == suffix or d.endswith("." + suffix)]
+        if not targets:
+            continue
+        names = re.findall(r"nameserver\[\d+\]\s*:\s*(\S+)", block)
+        if not names:
+            return False
+        if "if_index" in block and re.findall(r"if_index\s*:\s*\d+\s+\(([^)]+)\)", block) != [device]:
+            return False
+        resolvers.update((ns, targets[0]) for ns in names)
+    if not has_default or not resolvers or not all(via_tun(ns, resolver=True) for ns, _ in resolvers):
+        return False
+    # dig 在 macOS 不一定使用系统的域名专用解析器，显式指定已核验的服务器。
+    for ns, target in sorted(resolvers):
+        answer = run("dig", "+short", "+time=2", "+tries=1", "@" + ns, target, "A")
+        addresses = [a for a in answer.splitlines() if re.fullmatch(r"[0-9.]+", a)]
+        if not addresses or not all(service_address(a) for a in addresses):
+            return False
+    return True
+
+
+def verify_routes():
+    for domain in domains:
+        result = run("dscacheutil", "-q", "host", "-a", "name", domain)
+        addresses = set(re.findall(r"(?m)^\s*ip_address:\s*(\S+)", result))
+        if not addresses or not all(via_tun(a) for a in addresses):
+            return False
+    return True
+
+
+try:
+    passed = (verify_dns if check == "dns" else verify_routes)()
+except (OSError, ValueError, subprocess.SubprocessError):
+    passed = False
+sys.exit(0 if passed else 1)
+PY_SING_BOX_PATH
+}
 
 # 代理客户端显示名(供检查细节输出)
 proxy_name() {
@@ -1449,9 +1586,14 @@ stun_ok() { merge_ok; }
 # 当前 Clash 模式(rule/global/direct);读取失败返回空
 clash_mode() { clash_rules mode 2>/dev/null; }
 
-# 置顶规则行为检测:三个生态域名全部解析到 fake-ip 段(198.18.x.x)即视为已置顶;未命中域名记入 ROUTE_MISSED
+# 非 Clash 客户端以行为检测为准，不推断客户端内部的规则顺序。
 route_ok() {
     ROUTE_MISSED=""
+    if [ -n "${SING_BOX_TUN:-}" ]; then
+        sing_box_path rules && return 0
+        ROUTE_MISSED=" 无法确认三个服务域名的全部 IPv4 路由均经 sing-box TUN"
+        return 1
+    fi
     local d a
     for d in claude.ai api.anthropic.com claudeusercontent.com; do
         a=$(dig +short +time=3 +tries=1 "$d" 2>/dev/null | head -1)
@@ -1835,11 +1977,15 @@ check() {
     fi
 
     if ! check_disabled "DNS"; then
-        dnsip=$(dig +short +time=3 +tries=1 claude.ai 2>/dev/null | head -1)
-        case "$dnsip" in
-            198.18.*) ;;
-            *) optional_failure "DNS未走隧道" ;;
-        esac
+        if [ -n "${SING_BOX_TUN:-}" ]; then
+            sing_box_path dns || optional_failure "无法验证 sing-box TUN 的 DNS 路径"
+        else
+            dnsip=$(dig +short +time=3 +tries=1 claude.ai 2>/dev/null | head -1)
+            case "$dnsip" in
+                198.18.*) ;;
+                *) optional_failure "DNS未走隧道" ;;
+            esac
+        fi
     fi
 
     if ! check_disabled "WebRTC"; then
@@ -1865,7 +2011,7 @@ check() {
             *) fails="$fails;置顶规则:状态无法验证" ;;
         esac
     else
-        route_ok || fails="$fails;置顶规则缺失(未命中:${ROUTE_MISSED# })"
+        route_ok || fails="$fails;置顶规则未验证(${ROUTE_MISSED# })"
     fi
 
     if ! check_disabled "客户端语言"; then
@@ -1982,6 +2128,10 @@ bodyguard_status() {
         echo "fail:客户端不一致(核心=$PROXY_MODE,保镖=$guard_mode;请重新运行安装器同步)"
         return
     fi
+    if [ -n "${SING_BOX_TUN:-}" ] && ! grep -q '^sing_box_tun() {' "$guard"; then
+        echo 'fail:旧保镖无法识别此 sing-box TUN，请重新运行新版安装器同步'
+        return
+    fi
     local lastkill
     lastkill=$(tail -1 "$HOME/Library/Logs/claude-bodyguard.log" 2>/dev/null | cut -c1-40)
     echo "ok:${lastkill:-待命}"
@@ -1998,7 +2148,14 @@ checkdetail() {
     else
         echo "代理内核=fail:$(proxy_name) 未运行"
     fi
-    if tun_up; then echo 'TUN网卡=ok'; else echo 'TUN网卡=fail:不在线'; fi
+    if tun_up; then
+        if [ -n "$SING_BOX_TUN" ]; then echo 'TUN网卡=ok:已核实 sing-box 接口及 IPv4 路由'
+        else echo 'TUN网卡=ok'; fi
+    elif [ "$PROXY_MODE" = "sing-box" ]; then
+        echo 'TUN网卡=fail:无法确认 sing-box 持有的 TUN 及其 IPv4 路由'
+    else
+        echo 'TUN网卡=fail:不在线'
+    fi
     trace=$(curl -s --max-time 8 https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null)
     ip=$(echo "$trace" | grep '^ip=' | cut -d= -f2)
     loc=$(echo "$trace" | grep '^loc=' | cut -d= -f2)
@@ -2031,6 +2188,12 @@ checkdetail() {
     echo "IPv6=$(ipv6_status)"
     if check_disabled "DNS"; then
         optional_result "DNS" ok
+    elif [ -n "$SING_BOX_TUN" ]; then
+        if sing_box_path dns; then
+            optional_result "DNS" ok "系统解析器经 sing-box TUN 且解析成功"
+        else
+            optional_result "DNS" fail "无法确认系统 DNS 经 sing-box TUN 并取得有效应答"
+        fi
     else
         dnsip=$(dig +short +time=3 +tries=1 claude.ai 2>/dev/null | head -1)
         case "$dnsip" in
@@ -2058,6 +2221,12 @@ checkdetail() {
         fi
     elif [ "$PROXY_MODE" = "clash-party" ]; then
         echo "规则置顶=$(clash_party_rules_status)"
+    elif [ -n "$SING_BOX_TUN" ]; then
+        if route_ok; then
+            echo '规则置顶=ok:三个服务域名的 IPv4 路由均经 sing-box TUN（行为检测）'
+        else
+            echo "规则置顶=fail:${ROUTE_MISSED# }"
+        fi
     else
         if route_ok; then
             echo '规则置顶=ok:行为检测通过'
@@ -2322,6 +2491,13 @@ ASEOF
             ok:*) echo "FIX:置顶规则 ✓ (${cp_fix_rule#ok:})" ;;
             *) echo "FIX:置顶规则 ✗ ${cp_fix_rule#fail:}" ;;
         esac
+    elif [ -n "${SING_BOX_TUN:-}" ]; then
+        if route_ok; then
+            echo "FIX:三个服务域名的 IPv4 路由均经 sing-box TUN ✓"
+        else
+            echo "FIX:置顶规则 ✗ ${ROUTE_MISSED# }"
+            fix_failed=1
+        fi
     elif [ "$PROXY_MODE" != "flclash" ] && ! route_ok; then
         echo "FIX:置顶规则 ✗ 请在 $(proxy_name) 中自行添加 DOMAIN-SUFFIX 置顶规则"
     fi
